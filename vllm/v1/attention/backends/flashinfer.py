@@ -39,6 +39,11 @@ from vllm.distributed.parallel_state import (
     get_dcp_world_size_and_rank,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.gemma4_tree_attn import (
+    FlashInferTreePrefill,
+    TreePrefillBatchPlan,
+    launch_gemma4_tree_attn_merge,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8StaticTensorSym,
@@ -860,6 +865,9 @@ class FlashInferMetadata:
     Will be `None` if `num_decode_tokens == 0`.
     """
 
+    tree_prefill: FlashInferTreePrefill | None = None
+    """Optional metadata for a shared-prefix tree group packed at the tail."""
+
 
 class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
     kv_cache_spec: AttentionSpec
@@ -884,6 +892,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self._noncausal_prefill_wrapper: BatchPrefillWithPagedKVCacheWrapper | None = (
             None  # Wrapper for non-causal prefill (DFlash)
         )
+        self._tree_prefix_wrapper: BatchPrefillWithPagedKVCacheWrapper | None = None
+        self._tree_k_scratch: torch.Tensor | None = None
+        self._tree_v_scratch: torch.Tensor | None = None
         self._decode_wrapper = None  # Wrapper for decode (general shape)
 
         if envs.VLLM_BATCH_INVARIANT:
@@ -1577,12 +1588,187 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self.paged_kv_last_page_len.copy_to_gpu(num_reqs)
         return paged_kv_indices
 
+    def _get_tree_prefix_wrapper(self) -> BatchPrefillWithPagedKVCacheWrapper:
+        if self._tree_prefix_wrapper is None:
+            backend = (
+                "trtllm-gen"
+                if (
+                    current_platform.is_device_capability_family(100)
+                    and self.q_data_type_prefill == FP8_DTYPE
+                )
+                else "auto"
+            )
+            # Dedicated workspace buffer so mixed-batch decode/prefill wrapper
+            # planning never overwrites the tree prefix wrapper's plan state.
+            self._tree_workspace_buffer = torch.zeros(
+                32 * 1024 * 1024, dtype=torch.uint8, device=self.device
+            )
+            self._tree_prefix_wrapper = BatchPrefillWithPagedKVCacheWrapper(
+                self._tree_workspace_buffer,
+                get_flashinfer_layout_string(self.kv_cache_layout),
+                backend=backend,
+            )
+        return self._tree_prefix_wrapper
+
+    def _build_tree_prefill(
+        self,
+        tree_plan: TreePrefillBatchPlan,
+        kv_cache_group_id: int,
+    ) -> FlashInferTreePrefill:
+        common_blocks = tree_plan.common_prefix_blocks_by_group[kv_cache_group_id]
+        page_size = self.page_size
+        num_pages_c = len(common_blocks)
+        win_size = (self.window_left + 1) if self.window_left >= 0 else 0
+        if win_size > 0:
+            max_q_pos = tree_plan.max_tree_seq_len - 1
+            min_q_pos = tree_plan.common_prefix_len
+            safe_start_pos = max(0, max_q_pos - win_size + 1)
+            safe_first_page = min(
+                num_pages_c, (safe_start_pos + page_size - 1) // page_size
+            )
+            left_first_pos = max(0, min_q_pos - win_size + 1)
+            left_first_page = min(safe_first_page, left_first_pos // page_size)
+            safe_pages = common_blocks[safe_first_page:num_pages_c]
+            left_pages = common_blocks[left_first_page:safe_first_page]
+            left_start_pos = left_first_page * page_size
+            num_left_tokens = len(left_pages) * page_size
+        else:
+            safe_pages = common_blocks
+            left_pages = ()
+            left_start_pos = 0
+            num_left_tokens = 0
+
+        t_tree = tree_plan.t_tree
+        prefix_wrapper = None
+        if safe_pages:
+            prefix_wrapper = self._get_tree_prefix_wrapper()
+            n_safe = len(safe_pages)
+            qo_indptr_cpu = torch.tensor([0, t_tree], dtype=torch.int32)
+            paged_kv_indptr_cpu = torch.tensor([0, n_safe], dtype=torch.int32)
+            paged_kv_last_page_len_cpu = torch.tensor([page_size], dtype=torch.int32)
+            kv_lens_cpu = torch.tensor([n_safe * page_size], dtype=torch.int32)
+            if PIN_MEMORY:
+                qo_indptr_cpu = qo_indptr_cpu.pin_memory()
+                paged_kv_indptr_cpu = paged_kv_indptr_cpu.pin_memory()
+                paged_kv_last_page_len_cpu = paged_kv_last_page_len_cpu.pin_memory()
+                kv_lens_cpu = kv_lens_cpu.pin_memory()
+            paged_kv_indices_gpu = torch.tensor(
+                safe_pages, dtype=torch.int32, device=self.device
+            )
+            prefix_wrapper.plan(
+                qo_indptr=qo_indptr_cpu,
+                paged_kv_indptr=paged_kv_indptr_cpu,
+                paged_kv_indices=paged_kv_indices_gpu,
+                paged_kv_last_page_len=paged_kv_last_page_len_cpu,
+                seq_lens=kv_lens_cpu,
+                num_qo_heads=self.num_qo_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim_qk=self.head_dim,
+                page_size=page_size,
+                causal=False,
+                sm_scale=self.sm_scale,
+                window_left=-1,
+                logits_soft_cap=self.logits_soft_cap,
+                q_data_type=self.q_data_type_prefill,
+                kv_data_type=self.kv_cache_dtype,
+                o_data_type=self.model_config.dtype,
+                fixed_split_size=self.prefill_fixed_split_size,
+                disable_split_kv=self.disable_split_kv,
+            )
+
+        if self._tree_k_scratch is None or self._tree_k_scratch.shape[0] < t_tree:
+            cap = max(t_tree, 256)
+            self._tree_k_scratch = torch.empty(
+                (cap, self.num_kv_heads, self.head_dim),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            self._tree_v_scratch = torch.empty(
+                (cap, self.num_kv_heads, self.head_dim),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+        assert self._tree_v_scratch is not None
+
+        branch_start_gpu = torch.from_numpy(tree_plan.branch_start_np).to(
+            self.device, non_blocking=True
+        )
+        pos_in_tree_gpu = torch.from_numpy(tree_plan.pos_in_tree_np).to(
+            self.device, non_blocking=True
+        )
+        left_page_ids_gpu = (
+            torch.tensor(left_pages, dtype=torch.int32, device=self.device)
+            if left_pages
+            else None
+        )
+        return FlashInferTreePrefill(
+            token_start=tree_plan.tree_token_start,
+            t_tree=t_tree,
+            u_shared=tree_plan.u_shared,
+            tail_start_pos=tree_plan.common_prefix_len,
+            q_data_type=self.q_data_type_prefill,
+            prefix_wrapper=prefix_wrapper,
+            branch_start=branch_start_gpu,
+            pos_in_tree=pos_in_tree_gpu,
+            left_page_ids=left_page_ids_gpu,
+            num_left_tokens=num_left_tokens,
+            left_start_pos=left_start_pos,
+            window_size=win_size,
+            k_scratch=self._tree_k_scratch[:t_tree],
+            v_scratch=self._tree_v_scratch[:t_tree],
+        )
+
     def build(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> FlashInferMetadata:
+        tree_plan: TreePrefillBatchPlan | None = common_attn_metadata.tree_prefill_plan
+        full_num_actual_tokens = common_attn_metadata.num_actual_tokens
+        if tree_plan is not None:
+            tree_meta = self._build_tree_prefill(
+                tree_plan, common_attn_metadata.kv_cache_group_id
+            )
+            if tree_plan.num_non_tree_reqs == 0:
+                return FlashInferMetadata(
+                    kv_cache_layout=self.kv_cache_layout,
+                    num_actual_tokens=full_num_actual_tokens,
+                    slot_mapping=common_attn_metadata.slot_mapping,
+                    q_data_type_prefill=self.q_data_type_prefill,
+                    q_data_type_decode=self.q_data_type_decode,
+                    num_decodes=0,
+                    num_decode_tokens=0,
+                    num_prefills=0,
+                    num_prefill_tokens=0,
+                    causal=common_attn_metadata.causal,
+                    prefill=None,
+                    decode=None,
+                    tree_prefill=tree_meta,
+                )
+            nr = tree_plan.num_non_tree_reqs
+            seq_ub = (
+                common_attn_metadata.seq_lens_cpu_upper_bound[:nr]
+                if common_attn_metadata.seq_lens_cpu_upper_bound is not None
+                else None
+            )
+            common_attn_metadata = common_attn_metadata.replace(
+                num_reqs=nr,
+                num_actual_tokens=tree_plan.tree_token_start,
+                query_start_loc=common_attn_metadata.query_start_loc[: nr + 1],
+                query_start_loc_cpu=common_attn_metadata.query_start_loc_cpu[: nr + 1],
+                seq_lens=common_attn_metadata.seq_lens[:nr],
+                seq_lens_cpu_upper_bound=seq_ub,
+                block_table_tensor=common_attn_metadata.block_table_tensor[:nr],
+                is_prefilling=(
+                    common_attn_metadata.is_prefilling[:nr]
+                    if common_attn_metadata.is_prefilling is not None
+                    else None
+                ),
+            )
+        else:
+            tree_meta = None
+
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         causal = common_attn_metadata.causal
@@ -1675,7 +1861,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # case by case depending on the batch contents and backend selection.
         attn_metadata = FlashInferMetadata(
             kv_cache_layout=self.kv_cache_layout,
-            num_actual_tokens=num_actual_tokens,
+            num_actual_tokens=full_num_actual_tokens,
             slot_mapping=common_attn_metadata.slot_mapping,
             q_data_type_prefill=self.q_data_type_prefill,
             q_data_type_decode=self.q_data_type_decode,
@@ -1686,6 +1872,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             causal=causal,
             prefill=None,
             decode=None,
+            tree_prefill=tree_meta,
         )
 
         # Guard access to seq_lens_cpu, which may not always be needed
@@ -2386,9 +2573,10 @@ class FlashInferImpl(AttentionImpl):
             assert output.dtype != FP4_DTYPE
 
         # Regular attention (common case).
-        # Decodes are at the front and prefills are at the back.
+        # Decodes are at the front, normal prefills next, optional tree at tail.
         if num_prefill_tokens > 0:
-            prefill_query = query[num_decode_tokens:]
+            prefill_end = num_decode_tokens + num_prefill_tokens
+            prefill_query = query[num_decode_tokens:prefill_end]
             assert prefill_query.shape[0] == num_prefill_tokens
 
             # Convert query to the expected dtype for prefill if needed.
@@ -2457,7 +2645,7 @@ class FlashInferImpl(AttentionImpl):
                     if needs_fp8_out_prefill:
                         out_prefill = self._nvfp4_fp8_out[:num_prefill_tokens]
                     else:
-                        out_prefill = output[num_decode_tokens:]
+                        out_prefill = output[num_decode_tokens:prefill_end]
 
                     if isinstance(
                         prefill_wrapper, BatchAttentionWithAttentionSinkWrapper
@@ -2509,14 +2697,14 @@ class FlashInferImpl(AttentionImpl):
                 if output.dtype == FP4_DTYPE:
                     assert self.o_sf_scale is not None
                     out = FP4Tensor(
-                        data=output[num_decode_tokens:],
+                        data=output[num_decode_tokens:prefill_end],
                         scale=output_block_scale,
                         scale_start_index=num_decode_tokens,
                         original_shape=prefill_query.shape,
                     )
                 else:
                     assert self.o_sf_scale is None
-                    out = output[num_decode_tokens:]
+                    out = output[num_decode_tokens:prefill_end]
 
                 # NVFP4 trtllm kernel only supports FP8 output.
                 # Use a pre-allocated FP8 buffer and dequantize afterwards.
@@ -2596,6 +2784,76 @@ class FlashInferImpl(AttentionImpl):
                     output[
                         num_decode_tokens : num_decode_tokens + num_prefill_tokens
                     ].copy_(out[:num_prefill_tokens])
+
+        tree_meta = attn_metadata.tree_prefill
+        if tree_meta is not None:
+            logger.info_once(
+                "Executing shared-prefix tree-masked attention merge."
+            )
+            tree_start = tree_meta.token_start
+            tree_end = tree_start + tree_meta.t_tree
+            tree_query = query[tree_start:tree_end]
+            tree_query = self.maybe_quant_query(
+                tree_query, tree_meta.q_data_type, layer._q_scale
+            )
+            if tree_meta.prefix_wrapper is not None:
+                o_pref, lse_pref = tree_meta.prefix_wrapper.run(
+                    tree_query,
+                    kv_cache_tuple,
+                    q_scale=layer._q_scale_float,
+                    k_scale=layer._k_scale_float,
+                    v_scale=layer._v_scale_float,
+                    return_lse=True,
+                )
+            else:
+                o_pref, lse_pref = None, None
+            if output.dtype == FP8_DTYPE:
+                assert output_scale is not None
+                tree_out = torch.empty(
+                    (tree_meta.t_tree, self.num_heads, self.head_size),
+                    dtype=torch.bfloat16,
+                    device=output.device,
+                )
+            else:
+                assert output.dtype == torch.bfloat16, (
+                    f"Unsupported tree_prefill output dtype: {output.dtype}"
+                )
+                tree_out = output[tree_start:tree_end]
+            launch_gemma4_tree_attn_merge(
+                q=tree_query,
+                k_tail=tree_meta.k_scratch,
+                v_tail=tree_meta.v_scratch,
+                o_prefix=o_pref,
+                lse_prefix=lse_pref,
+                branch_start=tree_meta.branch_start,
+                pos_in_tree=tree_meta.pos_in_tree,
+                kv_cache=(
+                    kv_cache if tree_meta.num_left_tokens > 0 else None
+                ),
+                left_page_ids=tree_meta.left_page_ids,
+                out=tree_out,
+                t_tree=tree_meta.t_tree,
+                u_shared=tree_meta.u_shared,
+                tail_start_pos=tree_meta.tail_start_pos,
+                num_left_tokens=tree_meta.num_left_tokens,
+                left_start_pos=tree_meta.left_start_pos,
+                window_size=tree_meta.window_size,
+                block_size=int(kv_cache.shape[2]),
+                sm_scale=self.scale,
+                q_scale=layer._q_scale_float,
+                k_scale=layer._k_scale_float,
+                v_scale=layer._v_scale_float,
+            )
+            if output.dtype == FP8_DTYPE:
+                tree_fp8, _ = custom_ops.scaled_fp8_quant(
+                    tree_out.view(
+                        tree_meta.t_tree, self.num_heads * self.head_size
+                    ),
+                    scale=output_scale,
+                )
+                output[tree_start:tree_end].copy_(
+                    tree_fp8.view(tree_meta.t_tree, self.num_heads, self.head_size)
+                )
 
         if num_decode_tokens > 0:
             decode_query_tokens = num_decode_tokens

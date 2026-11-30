@@ -241,6 +241,7 @@ class DefaultModelState(ModelState):
             req_idx=input_batch.idx_mapping_np,
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
+            tree_prefill=input_batch.tree_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
         return attn_metadata

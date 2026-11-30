@@ -131,6 +131,9 @@ class InputBatch:
     # adaptive verification with batch-sharded sampling, when the budget binds.
     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
 
+    # Optional shared-prefix tree prefill plan packed at the batch tail.
+    tree_prefill: object = None
+
     @classmethod
     def make_dummy(
         cls,

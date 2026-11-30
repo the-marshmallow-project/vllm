@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
@@ -1874,6 +1875,14 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         Returns the upper-cased quant_algo string, or *None* if the prefix
         is not found.
         """
+        if (
+            os.environ.get("MALLOW_QKV_NVFP4_WEIGHTS_DIR")
+            and prefix.endswith(".self_attn.qkv_proj")
+            and "vision_tower" not in prefix
+            and "audio_tower" not in prefix
+        ):
+            return "NVFP4"
+
         # 1. Direct lookup
         for candidate in self._quantized_layer_prefix_candidates(prefix):
             if candidate in self.quantized_layers:
