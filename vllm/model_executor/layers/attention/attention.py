@@ -341,6 +341,10 @@ class Attention(nn.Module, AttentionLayerBase):
                 sliding_window,
             )
 
+        if kv_cache_dtype == "nvfp4" and head_size == 512:
+            # SM100 trtllm-gen has no NVFP4 context cubin for head_dim=512;
+            # keep H=512 full-attention layers in FP8 while SWA (H=256) uses NVFP4.
+            kv_cache_dtype = "fp8"
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
             kv_cache_dtype, vllm_config.model_config
         )
