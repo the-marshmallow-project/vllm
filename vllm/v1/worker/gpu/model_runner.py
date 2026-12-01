@@ -47,6 +47,14 @@ from vllm.distributed.parallel_state import get_dcp_group, get_pp_group
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.model_executor.layers.fusion.gemma4_tree_attn import (
+    TreeCandidateInfo,
+    TreePrefillBatchPlan,
+    build_tree_prefill_plan,
+    find_tree_prefill_group,
+    is_gemma4_tree_attn_supported,
+    replicate_tree_shared_blocks,
+)
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
 )
@@ -73,6 +81,7 @@ from vllm.tasks import SupportedTask
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
@@ -312,6 +321,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_prefill_lookahead=num_prefill_lookahead,
             use_dense_all_token_ids=use_dense_all_token_ids,
         )
+        self._tree_candidates: dict[int, TreeCandidateInfo] = {}
+        self._tree_prefill_enabled: bool = False
 
         # Speculative decoding.
         self.speculator = None
@@ -893,6 +904,37 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         else:
             self.kv_caches_by_layer = kv_caches_dict
             self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+            hf_text_cfg = getattr(self.model_config, "hf_text_config", None)
+            all_flashinfer = bool(self.attn_groups) and all(
+                g.backend.get_name() == "FLASHINFER"
+                for groups in self.attn_groups
+                for g in groups
+            )
+            self._tree_prefill_enabled = (
+                all_flashinfer
+                and self.cache_config.cache_dtype in ("fp8", "fp8_e4m3")
+                and not self.use_pp
+                and self.dcp_size == 1
+                and self.pcp_manager is None
+                and self.lora_config is None
+                and self.ubatch_runner is None
+                and getattr(hf_text_cfg, "model_type", "") in ("gemma4_text", "gemma4")
+                and getattr(hf_text_cfg, "num_kv_shared_layers", 0) == 0
+                and is_gemma4_tree_attn_supported()
+            )
+            if self._tree_prefill_enabled:
+                logger.info(
+                    "Enabled shared-prefix tree-masked prefill packing for Gemma 4."
+                )
+            elif getattr(hf_text_cfg, "model_type", "") in ("gemma4_text", "gemma4"):
+                logger.info(
+                    "Tree prefill disabled (all_fi=%s, cache_dtype=%s, "
+                    "num_kv_shared=%s, supported=%s)",
+                    all_flashinfer,
+                    self.cache_config.cache_dtype,
+                    getattr(hf_text_cfg, "num_kv_shared_layers", 0),
+                    is_gemma4_tree_attn_supported(),
+                )
 
             # AuxOutput connector requires resolved kv_cache_config.
             if self.vllm_config.aux_output_config.enabled:
@@ -1270,6 +1312,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
             return False
+        self._tree_candidates.pop(req_idx, None)
         if self.pooling_runner is not None:
             self.pooling_runner.remove_request(req_idx)
         if self.pp_handler is not None:
@@ -1356,6 +1399,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.block_tables.append_block_ids(
                 req_index, new_req_data.block_ids, overwrite=True
             )
+            if (
+                self._tree_prefill_enabled
+                and not prefill_only
+                and sampling_params is not None
+                and sampling_params.max_tokens == 1
+                and sampling_params.prompt_logprobs is None
+                and not new_req_data.mm_features
+                and new_req_data.lora_request is None
+                and len(new_req_data.prefill_token_ids)
+                > new_req_data.num_computed_tokens
+            ):
+                self._tree_candidates[req_index] = TreeCandidateInfo(
+                    prefill_token_ids=list(new_req_data.prefill_token_ids),
+                    block_ids=tuple(list(b) for b in new_req_data.block_ids),
+                    num_computed=new_req_data.num_computed_tokens,
+                )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 
             if self.is_last_pp_rank and new_req_data.sampling_params is not None:
@@ -1385,6 +1444,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.block_tables.append_block_ids(
                     req_index, req_new_block_ids, overwrite=False
                 )
+            if req_index in self._tree_candidates:
+                cand = self._tree_candidates[req_index]
+                if num_computed_tokens >= len(cand.prefill_token_ids):
+                    self._tree_candidates.pop(req_index, None)
+                else:
+                    cand.num_computed = num_computed_tokens
+                    if req_new_block_ids is not None:
+                        for g_idx, new_b in enumerate(req_new_block_ids):
+                            cand.block_ids[g_idx].extend(new_b)
 
         # Update CPU num_computed_prefill_tokens.
         np.minimum(
@@ -1472,6 +1540,65 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()
             )
 
+        tree_prefill: TreePrefillBatchPlan | None = None
+        if (
+            self._tree_prefill_enabled
+            and has_prefill
+            and self._tree_candidates
+            and self.adaptive_verification is None
+            and self.model_state.num_new_sampled_tokens_per_step == 1
+            and not scheduler_output.scheduled_encoder_inputs
+        ):
+            found = find_tree_prefill_group(
+                req_ids=req_ids,
+                num_scheduled_tokens=num_scheduled_tokens,
+                idx_mapping_np=idx_mapping_np,
+                prefill_len_np=prefill_len_np,
+                num_computed_prefill_tokens_np=num_computed_prefill_tokens_np,
+                candidates=self._tree_candidates,
+                block_sizes=self.block_tables.block_sizes,
+            )
+            if found is not None:
+                tree_batch_indices, common_prefix_len, u_shared = found
+                tree_set = set(tree_batch_indices)
+                non_tree_indices = [
+                    i for i in range(num_reqs) if i not in tree_set
+                ]
+                order = non_tree_indices + tree_batch_indices
+                order_np = np.array(order, dtype=np.intp)
+                req_ids = [req_ids[i] for i in order]
+                num_scheduled_tokens = num_scheduled_tokens[order_np].copy()
+                idx_mapping_np = idx_mapping_np[order_np]
+                prefill_len_np = prefill_len_np[order_np]
+                num_computed_prefill_tokens_np = num_computed_prefill_tokens_np[
+                    order_np
+                ]
+                is_prefilling_np = is_prefilling_np[order_np]
+                if max_seq_len_np is not None:
+                    max_seq_len_np = max_seq_len_np[order_np]
+                if num_draft_tokens_np is not None:
+                    num_draft_tokens_np = num_draft_tokens_np[order_np]
+                if prefill_runs_as_decode_np is not None:
+                    prefill_runs_as_decode_np = prefill_runs_as_decode_np[order_np]
+
+                num_non_tree = len(non_tree_indices)
+                tree_token_start = int(num_scheduled_tokens[:num_non_tree].sum())
+                tree_state_indices = [
+                    int(idx_mapping_np[i]) for i in range(num_non_tree, num_reqs)
+                ]
+                tree_prefill = build_tree_prefill_plan(
+                    tree_req_state_indices=tree_state_indices,
+                    tree_token_start=tree_token_start,
+                    num_non_tree_reqs=num_non_tree,
+                    common_prefix_len=common_prefix_len,
+                    u_shared=u_shared,
+                    candidates=self._tree_candidates,
+                    block_sizes=self.block_tables.block_sizes,
+                )
+                num_scheduled_tokens[num_non_tree:] = tree_prefill.packed_req_lens_np
+                num_toks = tree_token_start + tree_prefill.t_tree
+                decode_graph_eligible = False
+
         batch_state = BatchReqState(
             req_ids=req_ids,
             num_scheduled_tokens=num_scheduled_tokens,
@@ -1485,6 +1612,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prefill_runs_as_decode_np=prefill_runs_as_decode_np,
             decode_graph_eligible=decode_graph_eligible,
             max_seq_len_np=max_seq_len_np,
+            tree_prefill=tree_prefill,
         )
         return batch_state, get_uniform_decode_token_count(
             num_reqs, num_toks, max_query_len, decode_graph_eligible
@@ -1588,53 +1716,113 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
 
-        # Get prefill tokens if any.
-        if batch_req_state.has_prefill:
-            prepare_prefill_inputs(
-                self.input_buffers.input_ids,
-                self.req_states.next_prefill_tokens,
+        tree_plan = batch_req_state.tree_prefill
+        if tree_plan is not None:
+            nr = tree_plan.num_non_tree_reqs
+            t0 = tree_plan.tree_token_start
+            t1 = t0 + tree_plan.t_tree
+            if nr > 0:
+                if bool(batch_req_state.is_prefilling_np[:nr].any()):
+                    prepare_prefill_inputs(
+                        self.input_buffers.input_ids,
+                        self.req_states.next_prefill_tokens,
+                        idx_mapping[:nr],
+                        query_start_loc[: nr + 1],
+                        self.req_states.all_token_ids.gpu,
+                        self.req_states.prefill_len.gpu,
+                        self.req_states.num_computed_tokens.gpu,
+                    )
+                prepare_pos_seq_lens(
+                    idx_mapping[:nr],
+                    query_start_loc[: nr + 1],
+                    self.req_states.num_computed_tokens.gpu,
+                    self.input_buffers.positions,
+                    self.input_buffers.seq_lens,
+                )
+                non_tree_logits_indices = combine_sampled_and_draft_tokens(
+                    self.input_buffers.input_ids,
+                    idx_mapping[:nr],
+                    self.req_states.last_sampled_tokens,
+                    query_start_loc[: nr + 1],
+                    self.input_buffers.seq_lens[:nr],
+                    self.req_states.prefill_len.gpu,
+                    self.req_states.draft_tokens,
+                    cu_num_logits[: nr + 1],
+                    int(cu_num_logits_np[nr]),
+                    self.model_state.num_new_sampled_tokens_per_step,
+                )
+            else:
+                non_tree_logits_indices = None
+
+            self.input_buffers.input_ids[t0:t1].copy_(
+                async_tensor_h2d(tree_plan.tree_input_ids_np, device=self.device)
+            )
+            self.input_buffers.positions[t0:t1].copy_(
+                async_tensor_h2d(tree_plan.tree_positions_np, device=self.device)
+            )
+            self.input_buffers.seq_lens[nr:num_reqs].copy_(
+                async_tensor_h2d(
+                    batch_req_state.prefill_len_np[nr:num_reqs], device=self.device
+                )
+            )
+            seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+            tree_logits_indices = async_tensor_h2d(
+                tree_plan.branch_logits_indices_np, device=self.device
+            )
+            logits_indices = (
+                tree_logits_indices
+                if non_tree_logits_indices is None
+                else torch.cat([non_tree_logits_indices, tree_logits_indices], dim=0)
+            )
+            fast_prefill = None
+        else:
+            # Get prefill tokens if any.
+            if batch_req_state.has_prefill:
+                prepare_prefill_inputs(
+                    self.input_buffers.input_ids,
+                    self.req_states.next_prefill_tokens,
+                    idx_mapping,
+                    query_start_loc,
+                    self.req_states.all_token_ids.gpu,
+                    self.req_states.prefill_len.gpu,
+                    self.req_states.num_computed_tokens.gpu,
+                )
+
+            # Prepare positions and seq_lens.
+            prepare_pos_seq_lens(
                 idx_mapping,
                 query_start_loc,
-                self.req_states.all_token_ids.gpu,
-                self.req_states.prefill_len.gpu,
                 self.req_states.num_computed_tokens.gpu,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+            )
+            seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+
+            # Some input token ids are directly read from the last sampled tokens
+            # and draft tokens. Also, get the logits indices to sample tokens from.
+            logits_indices = combine_sampled_and_draft_tokens(
+                self.input_buffers.input_ids,
+                idx_mapping,
+                self.req_states.last_sampled_tokens,
+                query_start_loc,
+                seq_lens,
+                self.req_states.prefill_len.gpu,
+                self.req_states.draft_tokens,
+                cu_num_logits,
+                total_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
             )
 
-        # Prepare positions and seq_lens.
-        prepare_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            self.req_states.num_computed_tokens.gpu,
-            self.input_buffers.positions,
-            self.input_buffers.seq_lens,
-        )
-        seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
-
-        # Some input token ids are directly read from the last sampled tokens
-        # and draft tokens. Also, get the logits indices to sample tokens from.
-        logits_indices = combine_sampled_and_draft_tokens(
-            self.input_buffers.input_ids,
-            idx_mapping,
-            self.req_states.last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
-            self.req_states.prefill_len.gpu,
-            self.req_states.draft_tokens,
-            cu_num_logits,
-            total_num_logits,
-            self.model_state.num_new_sampled_tokens_per_step,
-        )
-
-        fast_prefill = None
-        if self.fast_prefill is not None:
-            fast_prefill = self.fast_prefill.prepare(
-                logits_indices,
-                num_reqs,
-                cu_num_logits_np,
-                batch_req_state.has_prefill,
-                batch_desc,
-                num_active_loras=num_active_loras,
-            )
+            fast_prefill = None
+            if self.fast_prefill is not None:
+                fast_prefill = self.fast_prefill.prepare(
+                    logits_indices,
+                    num_reqs,
+                    cu_num_logits_np,
+                    batch_req_state.has_prefill,
+                    batch_desc,
+                    num_active_loras=num_active_loras,
+                )
 
         # CPU upper bound on seq_lens; padded entries left at zero.
         num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
@@ -1644,6 +1832,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_scheduled_tokens_upper_bound,
             out=seq_lens_cpu_upper_bound_np[:num_reqs],
         )
+        if tree_plan is not None:
+            nr = tree_plan.num_non_tree_reqs
+            seq_lens_cpu_upper_bound_np[nr:num_reqs] = batch_req_state.prefill_len_np[
+                nr:num_reqs
+            ]
         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
 
         prompt_lens = None
@@ -1687,6 +1880,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             has_structured_output_reqs=scheduler_output.has_structured_output_requests,
             prompt_lens=prompt_lens,
             fast_prefill=fast_prefill,
+            tree_prefill=tree_plan,
             max_query_len=(
                 int(num_scheduled_tokens_upper_bound.max())
                 if adaptive_verification is not None
@@ -1711,12 +1905,35 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
         # Kernel pads beyond num_tokens with PAD_SLOT_ID.
-        slot_mappings = self.block_tables.compute_slot_mappings(
-            input_batch.idx_mapping,
-            input_batch.query_start_loc,
-            input_batch.positions,
-            num_tokens_padded=input_batch.num_tokens_after_padding,
-        )
+        tree_plan: TreePrefillBatchPlan | None = input_batch.tree_prefill
+        if tree_plan is not None:
+            nr = tree_plan.num_non_tree_reqs
+            t0 = tree_plan.tree_token_start
+            t1 = t0 + tree_plan.t_tree
+            if nr > 0:
+                slot_mappings = self.block_tables.compute_slot_mappings(
+                    input_batch.idx_mapping[:nr],
+                    input_batch.query_start_loc[: nr + 1],
+                    input_batch.positions,
+                    num_tokens_padded=input_batch.num_tokens_after_padding,
+                )
+            else:
+                slot_mappings = self.block_tables.slot_mappings[
+                    :, : input_batch.num_tokens_after_padding
+                ]
+                slot_mappings.fill_(PAD_SLOT_ID)
+            slot_mappings[:, t0:t1].copy_(
+                async_tensor_h2d(tree_plan.tree_slot_mappings_np, device=self.device)
+            )
+            if t1 < slot_mappings.shape[1]:
+                slot_mappings[:, t1:].fill_(PAD_SLOT_ID)
+        else:
+            slot_mappings = self.block_tables.compute_slot_mappings(
+                input_batch.idx_mapping,
+                input_batch.query_start_loc,
+                input_batch.positions,
+                num_tokens_padded=input_batch.num_tokens_after_padding,
+            )
         return block_tables, slot_mappings
 
     def prepare_dummy_attn(
@@ -2267,6 +2484,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)
 
+        if not dummy_run and input_batch.tree_prefill is not None:
+            replicate_tree_shared_blocks(
+                input_batch.tree_prefill,
+                self.kv_cache_config,
+                self.kv_caches_by_layer,
+            )
+
         self.kv_connector.finish_forward()
 
         if self.is_last_pp_rank:
@@ -2698,6 +2922,7 @@ class BatchReqState(NamedTuple):
     has_prefill: bool
     prefill_runs_as_decode_np: np.ndarray | None  # [num_reqs]
     decode_graph_eligible: bool
+    tree_prefill: TreePrefillBatchPlan | None = None
 
 
 def sort_batch_req_ids(

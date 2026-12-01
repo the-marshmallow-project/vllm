@@ -27,11 +27,22 @@ KERNEL_PATH = ROOT / "vllm/model_executor/layers/fusion/gelu_tanh_nvfp4_quant.py
 
 TOUCHED_FILES = [
     "vllm/envs.py",
+    "vllm/config/compilation.py",
     "vllm/v1/worker/gpu/warmup.py",
+    "vllm/v1/worker/gpu/model_runner.py",
+    "vllm/v1/worker/gpu/input_batch.py",
+    "vllm/v1/worker/gpu/attn_utils.py",
+    "vllm/v1/worker/gpu/model_states/default.py",
+    "vllm/v1/attention/backend.py",
+    "vllm/v1/attention/backends/flashinfer.py",
+    "vllm/model_executor/layers/attention/attention.py",
     "vllm/model_executor/models/gemma4.py",
     "vllm/model_executor/models/gemma4_mtp.py",
     "vllm/model_executor/layers/fusion/fused_act_quant.py",
     "vllm/model_executor/layers/fusion/gelu_tanh_nvfp4_quant.py",
+    "vllm/model_executor/layers/fusion/gemma4_qkv_fusion.py",
+    "vllm/model_executor/layers/fusion/gemma4_tree_attn.py",
+    "vllm/model_executor/layers/fusion/gelu_nvfp4_gemm_cute_dsl.py",
     "vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py",
     "vllm/v1/worker/gpu/spec_decode/gemma4/speculator.py",
 ]
@@ -620,3 +631,250 @@ def test_prompt_lookup_propose_uses_nonblocking_index_fill():
                         f"Blocking subscript assign to lookup_extended "
                         f"at line {node.lineno}"
                     )
+
+
+def _exec_functions(path: Path, names: list[str], namespace: dict):
+    tree = ast.parse(path.read_text())
+    wanted = set(names)
+    body = [
+        ast.ImportFrom(
+            module="__future__", names=[ast.alias(name="annotations")], level=0
+        )
+    ]
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted:
+            body.append(node)
+    mod = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
+    exec(compile(mod, str(path), "exec"), namespace)
+    return {k: namespace[k] for k in names}
+
+
+def test_phase2_cuda_sources_packaged():
+    fusion_dir = KERNEL_PATH.parent
+    for fname, sym in [
+        (
+            "gemma4_qkv_norm_rope_kv_scatter.cu",
+            "launch_gemma4_qkv_norm_rope_kv_scatter",
+        ),
+        ("gemma4_tree_attn_merge.cu", "launch_gemma4_tree_attn_merge"),
+    ]:
+        p = fusion_dir / fname
+        assert p.is_file(), f"Missing {p}"
+        assert sym in p.read_text()
+
+
+def test_gemma4_k_eq_v_weights_mapper_drops_duplicate_k_proj():
+    gemma4_path = ROOT / "vllm/model_executor/models/gemma4.py"
+    recorded = {}
+
+    class _FakeWeightsMapper:
+        def __init__(self, orig_to_new_substr, orig_to_new_stacked):
+            recorded["substr"] = orig_to_new_substr
+            recorded["stacked"] = orig_to_new_stacked
+
+    for tp_size, expected_k_shard in [(1, 1), (4, 1), (8, ["k", "v"])]:
+        recorded.clear()
+        ns = {
+            "get_tensor_model_parallel_world_size": lambda tp=tp_size: tp,
+            "WeightsMapper": _FakeWeightsMapper,
+            "ShardIds": object,
+        }
+        fns = _exec_functions(gemma4_path, ["_gemma4_layer_weights_mapper"], ns)
+        cfg = SimpleNamespace(
+            num_hidden_layers=6,
+            num_kv_shared_layers=0,
+            attention_k_eq_v=True,
+            layer_types=[
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "full_attention",
+            ],
+            per_layer_config=[
+                SimpleNamespace(num_key_value_heads=8) for _ in range(5)
+            ]
+            + [SimpleNamespace(num_key_value_heads=4)],
+        )
+        fns["_gemma4_layer_weights_mapper"](cfg)
+        assert recorded["stacked"]["layers.5.self_attn.k_proj."] == (
+            "layers.5.self_attn.qkv_proj.",
+            expected_k_shard,
+        )
+        assert recorded["stacked"]["layers.0.self_attn.v_proj."] == (
+            "layers.0.self_attn.qkv_proj.",
+            "v",
+        )
+
+
+def test_tree_prefill_grouping_and_plan_mixed_batch():
+    import math
+    from dataclasses import dataclass
+
+    import numpy as np
+
+    tree_path = ROOT / "vllm/model_executor/layers/fusion/gemma4_tree_attn.py"
+    ns = {"dataclass": dataclass, "math": math, "np": np, "torch": torch, "Any": object}
+    loaded = _exec_functions(
+        tree_path,
+        [
+            "TreeCandidateInfo",
+            "TreePrefillBatchPlan",
+            "find_tree_prefill_group",
+            "build_tree_prefill_plan",
+        ],
+        ns,
+    )
+    TreeCandidateInfo = loaded["TreeCandidateInfo"]
+    find_tree_prefill_group = loaded["find_tree_prefill_group"]
+    build_tree_prefill_plan = loaded["build_tree_prefill_plan"]
+
+    # 1 decode req (idx 0) + 4 safety branches (indices 1..4) sharing 128 cached
+    # tokens + 32 shared uncached tokens (filling 1 sliding block!) + 4 branch toks.
+    prefix_toks = list(range(100, 228))
+    shared_tail = list(range(500, 532))
+    sliding_prefix = [10, 11, 12, 13]  # 4 * 32 = 128
+    full_prefix = [20, 21]  # 2 * 64 = 128
+    candidates = {}
+    for b in range(4):
+        state_idx = 10 + b
+        candidates[state_idx] = TreeCandidateInfo(
+            prefill_token_ids=prefix_toks + shared_tail + [900 + b, 910, 920, 930],
+            block_ids=(
+                sliding_prefix + [100 + b, 200 + b],
+                full_prefix + [300 + b],
+            ),
+            num_computed=128,
+        )
+
+    req_ids = ["dec0", "s0", "s1", "s2", "s3"]
+    num_sched = np.array([1, 36, 36, 36, 36], dtype=np.int32)
+    idx_map = np.array([0, 10, 11, 12, 13], dtype=np.intp)
+    prefill_len = np.array([50, 164, 164, 164, 164], dtype=np.int32)
+    num_comp = np.array([50, 128, 128, 128, 128], dtype=np.int32)
+
+    found = find_tree_prefill_group(
+        req_ids, num_sched, idx_map, prefill_len, num_comp, candidates, [32, 64]
+    )
+    assert found == ([1, 2, 3, 4], 128, 32)
+
+    plan = build_tree_prefill_plan(
+        tree_req_state_indices=[10, 11, 12, 13],
+        tree_token_start=1,
+        num_non_tree_reqs=1,
+        common_prefix_len=128,
+        u_shared=32,
+        candidates=candidates,
+        block_sizes=[32, 64],
+    )
+    assert plan.t_tree == 32 + 4 * 4  # 48 instead of 144!
+    assert plan.unpacked_tree_tokens == 144
+    assert plan.branch_logits_indices_np.tolist() == [1 + 35, 1 + 39, 1 + 43, 1 + 47]
+    assert plan.packed_req_lens_np.tolist() == [36, 4, 4, 4]
+    # Sliding block 4 (pos 128..159) is FULL (<= 164), so req 1..3 replicate from req 0!
+    assert plan.shared_block_copies_by_group[0] == [
+        (100, 101, 32),
+        (100, 102, 32),
+        (100, 103, 32),
+    ]
+    # Full-attn block 2 (pos 128..191) is PARTIAL (192 > 164), so zero full-attn copies!
+    assert plan.shared_block_copies_by_group[1] == []
+
+
+def test_tree_prefill_same_step_reader_promotion_and_fallback():
+    """Same-step non-tree readers of a newly completed block must see it written
+    before attention: promote that single branch to req_0, or skip if >=2."""
+    import math
+    from dataclasses import dataclass
+
+    import numpy as np
+
+    tree_path = ROOT / "vllm/model_executor/layers/fusion/gemma4_tree_attn.py"
+    ns = {"dataclass": dataclass, "math": math, "np": np, "torch": torch, "Any": object}
+    loaded = _exec_functions(
+        tree_path,
+        ["TreeCandidateInfo", "find_tree_prefill_group"],
+        ns,
+    )
+    TreeCandidateInfo = loaded["TreeCandidateInfo"]
+    find_tree_prefill_group = loaded["find_tree_prefill_group"]
+
+    prefix = list(range(128))
+    shared_tail = list(range(1000, 1060))  # u=60
+    # 4 tree candidates (10..13), all completing full-attn block 2 (pos 128..191)
+    candidates = {}
+    for b in range(4):
+        candidates[10 + b] = TreeCandidateInfo(
+            prefill_token_ids=prefix + shared_tail + [2000 + b] * 6,
+            block_ids=([1, 2, 3, 4, 100 + b, 200 + b, 300 + b], [10, 11, 400 + b, 500 + b]),
+            num_computed=128,
+        )
+    # Non-tree reader (state 20) references branch 2's newly completed full block 402
+    candidates[20] = TreeCandidateInfo(
+        prefill_token_ids=prefix + shared_tail + [2002] * 4 + [3000, 3001],
+        block_ids=([1, 2, 3, 4, 102, 202, 302], [10, 11, 402, 509]),
+        num_computed=192,
+    )
+
+    req_ids = ["nt0", "s0", "s1", "s2", "s3"]
+    num_sched = np.array([2, 66, 66, 66, 66], dtype=np.int32)
+    idx_map = np.array([20, 10, 11, 12, 13], dtype=np.intp)
+    prefill_len = np.array([194, 194, 194, 194, 194], dtype=np.int32)
+    num_comp = np.array([192, 128, 128, 128, 128], dtype=np.int32)
+
+    found = find_tree_prefill_group(
+        req_ids, num_sched, idx_map, prefill_len, num_comp, candidates, [32, 64]
+    )
+    assert found is not None
+    group, lc, u = found
+    assert (lc, u) == (128, 60)
+    # Branch 2 (batch idx 3, state 12) promoted to req_0!
+    assert group[0] == 3
+    assert set(group) == {1, 2, 3, 4}
+
+    # Add a second non-tree reader referencing branch 3's block 403 -> must skip (None).
+    candidates[21] = TreeCandidateInfo(
+        prefill_token_ids=prefix + shared_tail + [2003] * 4 + [3002, 3003],
+        block_ids=([1, 2, 3, 4, 103, 203, 303], [10, 11, 403, 510]),
+        num_computed=192,
+    )
+    req_ids2 = ["nt0", "nt1", "s0", "s1", "s2", "s3"]
+    num_sched2 = np.array([2, 2, 66, 66, 66, 66], dtype=np.int32)
+    idx_map2 = np.array([20, 21, 10, 11, 12, 13], dtype=np.intp)
+    prefill_len2 = np.array([194, 194, 194, 194, 194, 194], dtype=np.int32)
+    num_comp2 = np.array([192, 192, 128, 128, 128, 128], dtype=np.int32)
+    assert (
+        find_tree_prefill_group(
+            req_ids2, num_sched2, idx_map2, prefill_len2, num_comp2, candidates, [32, 64]
+        )
+        is None
+    )
+
+
+def test_interleave_gate_up_nvfp4_weights():
+    c2_path = ROOT / "vllm/model_executor/layers/fusion/gelu_nvfp4_gemm_cute_dsl.py"
+    loaded = _exec_functions(
+        c2_path, ["interleave_gate_up_nvfp4_weights"], {"torch": torch}
+    )
+    fn = loaded["interleave_gate_up_nvfp4_weights"]
+    d = 64
+    w_gate = torch.arange(d * 8, dtype=torch.uint8).reshape(d, 8)
+    w_up = (torch.arange(d * 8, dtype=torch.uint8) + 100).reshape(d, 8)
+    s_gate = torch.arange(d * 2, dtype=torch.uint8).reshape(d, 2)
+    s_up = (torch.arange(d * 2, dtype=torch.uint8) + 50).reshape(d, 2)
+    wi, si = fn(torch.cat([w_gate, w_up], dim=0), torch.cat([s_gate, s_up], dim=0))
+    for blk in range(d // 16):
+        assert torch.equal(
+            wi[blk * 32 : blk * 32 + 16], w_gate[blk * 16 : (blk + 1) * 16]
+        )
+        assert torch.equal(
+            wi[blk * 32 + 16 : blk * 32 + 32], w_up[blk * 16 : (blk + 1) * 16]
+        )
+        assert torch.equal(
+            si[blk * 32 : blk * 32 + 16], s_gate[blk * 16 : (blk + 1) * 16]
+        )
+        assert torch.equal(
+            si[blk * 32 + 16 : blk * 32 + 32], s_up[blk * 16 : (blk + 1) * 16]
+        )
+

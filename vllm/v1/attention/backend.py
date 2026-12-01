@@ -471,6 +471,12 @@ class CommonAttentionMetadata:
     fixed sliding window. None disables R-SWA. The attention backend copies this
     into its own persistent buffer and reads ``rswa_window`` from model config."""
 
+    tree_prefill_plan: Any = None
+    """Optional TreePrefillBatchPlan for a shared-prefix tree group packed at
+    the tail of the batch."""
+    kv_cache_group_id: int = 0
+    """KV-cache group index corresponding to this CommonAttentionMetadata."""
+
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
 
