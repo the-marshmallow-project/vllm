@@ -39,15 +39,17 @@ def started_max_num_scheduled_tokens(scheduler: "Scheduler") -> int:
 def min_max_num_scheduled_tokens(scheduler: "Scheduler") -> int:
     """The smallest step token budget every request can progress under.
 
-    A decode needs a slot per running request, a full-cache-hit request needs
-    its token plus the draft slots (`num_lookahead_tokens`, the margin
-    start-up checks `max_num_batched_tokens` against), and a prefill chunk
-    may not end within `num_prefill_lookahead_tokens` of the prompt's end.
-    Without chunked prefill a whole prompt must fit.
+    A decode needs a slot per running request. A new decode request is padded
+    to `1 + num_speculative_tokens` rows or not scheduled, and drafters that
+    write past the query need `num_lookahead_tokens + 1` (the margin start-up
+    checks `max_num_batched_tokens` against). A prefill chunk may not end
+    within `num_prefill_lookahead_tokens` of the prompt's end. Without chunked
+    prefill a whole prompt must fit.
     """
     vllm_config = scheduler.vllm_config
     low = max(
         scheduler.max_num_running_reqs,
+        vllm_config.num_speculative_tokens + 1,
         vllm_config.num_lookahead_tokens + 1,
         vllm_config.num_prefill_lookahead_tokens,
     )

@@ -9200,6 +9200,9 @@ def test_scheduler_budgets_apply_from_the_next_step():
     for request in (reply, *warmups):
         scheduler.add_request(request)
 
+    # Graph padding would add tokens to warm-ups where graphs are captured.
+    scheduler.prefill_graph_sizes = ()
+
     def step(**changes):
         if changes:
             budgets.set_scheduler_budgets(scheduler, **changes)
@@ -9236,6 +9239,7 @@ def test_holdback_set_at_runtime_holds_warmups_back(monkeypatch):
         SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0]),
     )
     scheduler = create_scheduler(max_num_batched_tokens=1024)
+    scheduler.prefill_graph_sizes = ()
     (reply,) = create_requests(num_requests=1, num_tokens=100, req_ids=["reply"])
     for request in (reply, *_warmups("w0", num_tokens=1000)):
         scheduler.add_request(request)
@@ -9292,12 +9296,11 @@ def test_set_scheduler_budgets_refuses_invalid_values(changes):
 
 
 def test_step_token_budget_keeps_room_for_drafts():
-    """Below one token plus the draft slots, a full-cache-hit request could
-    never be scheduled; start-up checks the same margin."""
+    """A new decode request is padded to one token plus its draft tokens or
+    not scheduled, so a smaller step budget would strand it."""
     scheduler = create_scheduler(
         max_num_seqs=8, max_num_batched_tokens=1024, num_speculative_tokens=15
     )
-    assert scheduler.vllm_config.num_lookahead_tokens == 15
     with pytest.raises(ValueError, match=r"\[16, 1024\]"):
         budgets.set_scheduler_budgets(scheduler, max_num_scheduled_tokens=15)
     budgets.set_scheduler_budgets(scheduler, max_num_scheduled_tokens=16)
