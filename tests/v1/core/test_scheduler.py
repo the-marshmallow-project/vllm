@@ -49,6 +49,8 @@ from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.sched import budgets
+from vllm.v1.core.sched import scheduler as scheduler_module
 from vllm.v1.core.sched.diffusion_scheduler import (
     DiffusionAsyncScheduler,
     DiffusionScheduler,
@@ -9188,57 +9190,117 @@ def _warmups(*req_ids: str, num_tokens: int) -> list[Request]:
 
 
 def test_scheduler_budgets_apply_from_the_next_step():
-    """A load test compares budgets inside one server: a change applies to the
-    next `schedule()` while requests run."""
+    """A load test compares budgets inside one server: each change applies to
+    the next `schedule()` while requests run. Each step below is shaped so the
+    knob it changes decides the result."""
     scheduler = create_scheduler(max_num_batched_tokens=1024)
     assert scheduler.reply_first
     (reply,) = create_requests(num_requests=1, num_tokens=1100, req_ids=["reply"])
-    for request in (reply, *_warmups("w0", "w1", num_tokens=1000)):
+    warmups = (*_warmups("w0", num_tokens=100), *_warmups("w1", num_tokens=1000))
+    for request in (reply, *warmups):
         scheduler.add_request(request)
 
-    # The platform's default budget holds the new warm-ups back for 1 s.
-    assert scheduler.schedule().num_scheduled_tokens == {"reply": 1024}
+    def step(**changes):
+        if changes:
+            budgets.set_scheduler_budgets(scheduler, **changes)
+        return scheduler.schedule().num_scheduled_tokens
 
-    budgets = scheduler.set_scheduler_budgets(
-        warmup_slots=1, holdback_s=0, warmup_tokens=64, max_num_scheduled_tokens=100
-    )
-    # The step budget caps the step; one warm-up slot admits only w0.
-    assert scheduler.schedule().num_scheduled_tokens == {"reply": 76, "w0": 24}
-    assert budgets == scheduler.get_scheduler_budgets()
-    assert budgets == {
+    # The platform's default budget holds new warm-ups back for 1 s.
+    assert step() == {"reply": 1024}
+    # w0's chunk is capped by warmup_tokens (124 of the 200-token budget left).
+    assert step(
+        warmup_slots=1, holdback_s=0, warmup_tokens=64, max_num_scheduled_tokens=200
+    ) == {"reply": 76, "w0": 64}
+    # The default share under the lowered budget: 200 // 16.
+    assert step(warmup_tokens=None) == {"w0": 12}
+    # w0 still holds the only warm-up slot, so w1 waits despite the budget left.
+    assert step(warmup_tokens=9999) == {"w0": 24}
+    # A second slot admits w1, up to the 200-token budget.
+    assert step(warmup_slots=2) == {"w1": 200}
+    assert budgets.get_scheduler_budgets(scheduler) == {
         "reply_first": True,
-        "warmup_slots": 1,
+        "warmup_slots": 2,
         "holdback_s": 0.0,
-        "warmup_tokens": 64,
-        "max_num_scheduled_tokens": 100,
+        "warmup_tokens": 9999,
+        "max_num_scheduled_tokens": 200,
+        "max_num_scheduled_tokens_min": 16,
         "max_num_scheduled_tokens_limit": 1024,
     }
 
 
+def test_holdback_set_at_runtime_holds_warmups_back(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(
+        scheduler_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0]),
+    )
+    scheduler = create_scheduler(max_num_batched_tokens=1024)
+    (reply,) = create_requests(num_requests=1, num_tokens=100, req_ids=["reply"])
+    for request in (reply, *_warmups("w0", num_tokens=1000)):
+        scheduler.add_request(request)
+    budgets.set_scheduler_budgets(scheduler, holdback_s=5, warmup_tokens=64)
+
+    assert scheduler.schedule().num_scheduled_tokens == {"reply": 100}
+    clock[0] = 104.9
+    assert scheduler.schedule().num_scheduled_tokens == {}
+    clock[0] = 105.0
+    assert scheduler.schedule().num_scheduled_tokens == {"w0": 64}
+
+
+def test_set_scheduler_budgets_reports_the_step_it_applies_from(monkeypatch):
+    scheduler = create_scheduler(max_num_batched_tokens=1024)
+    scheduler.schedule()
+    scheduler.schedule()
+    monkeypatch.setattr(
+        budgets.flight_recorder, "get", lambda: SimpleNamespace(next_step=41)
+    )
+    result = budgets.set_scheduler_budgets(scheduler, max_num_scheduled_tokens=512)
+    assert result["applies_from_step"] == 3
+    assert result["applies_from_recorder_step"] == 41
+
+
 @pytest.mark.parametrize(
-    "budgets",
+    "changes",
     [
         {"warmup_slots": 0},
         {"warmup_slots": 17},  # more than max_num_seqs
         {"warmup_slots": True},
         {"warmup_slots": 1.5},
+        {"warmup_slots": None},
         {"holdback_s": -0.1},
         {"holdback_s": float("inf")},
+        {"holdback_s": float("nan")},
         {"holdback_s": "1"},
+        {"holdback_s": None},
         {"warmup_tokens": 0},
+        {"warmup_tokens": float("nan")},
         {"max_num_scheduled_tokens": 1025},  # above the value the server started with
         {"max_num_scheduled_tokens": 15},  # below max_num_seqs
+        {"max_num_scheduled_tokens": None},
         {"max_num_batched_tokens": 512},
         # Nothing applies when one value is refused.
         {"warmup_slots": 2, "max_num_scheduled_tokens": 4096},
     ],
 )
-def test_set_scheduler_budgets_refuses_invalid_values(budgets):
+def test_set_scheduler_budgets_refuses_invalid_values(changes):
     scheduler = create_scheduler(max_num_seqs=16, max_num_batched_tokens=1024)
-    before = scheduler.get_scheduler_budgets()
+    before = budgets.get_scheduler_budgets(scheduler)
     with pytest.raises(ValueError):
-        scheduler.set_scheduler_budgets(**budgets)
-    assert scheduler.get_scheduler_budgets() == before
+        budgets.set_scheduler_budgets(scheduler, **changes)
+    assert budgets.get_scheduler_budgets(scheduler) == before
+
+
+def test_step_token_budget_keeps_room_for_drafts():
+    """Below one token plus the draft slots, a full-cache-hit request could
+    never be scheduled; start-up checks the same margin."""
+    scheduler = create_scheduler(
+        max_num_seqs=8, max_num_batched_tokens=1024, num_speculative_tokens=15
+    )
+    assert scheduler.vllm_config.num_lookahead_tokens == 15
+    with pytest.raises(ValueError, match=r"\[16, 1024\]"):
+        budgets.set_scheduler_budgets(scheduler, max_num_scheduled_tokens=15)
+    budgets.set_scheduler_budgets(scheduler, max_num_scheduled_tokens=16)
 
 
 def test_set_scheduler_budgets_without_reply_first():
@@ -9247,9 +9309,9 @@ def test_set_scheduler_budgets_without_reply_first():
     )
     assert not scheduler.reply_first
     with pytest.raises(ValueError, match="Reply-first scheduling is off"):
-        scheduler.set_scheduler_budgets(warmup_slots=2)
-    budgets = scheduler.set_scheduler_budgets(max_num_scheduled_tokens=512)
-    assert budgets["max_num_scheduled_tokens"] == 512
+        budgets.set_scheduler_budgets(scheduler, warmup_slots=2)
+    result = budgets.set_scheduler_budgets(scheduler, max_num_scheduled_tokens=512)
+    assert result["max_num_scheduled_tokens"] == 512
 
 
 def test_scheduler_budget_rpcs_need_dev_mode(monkeypatch):
@@ -9266,11 +9328,12 @@ def test_scheduler_budget_rpcs_need_dev_mode(monkeypatch):
     assert scheduler.max_num_scheduled_tokens == 1024
 
     monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "1")
-    [budgets] = EngineCore.collective_rpc(
+    [result] = EngineCore.collective_rpc(
         engine, "set_scheduler_budgets", kwargs={"max_num_scheduled_tokens": 512}
     )
-    assert budgets["max_num_scheduled_tokens"] == 512
-    assert EngineCore.collective_rpc(engine, "get_scheduler_budgets") == [budgets]
+    assert result["max_num_scheduled_tokens"] == 512
+    [current] = EngineCore.collective_rpc(engine, "get_scheduler_budgets")
+    assert current["max_num_scheduled_tokens"] == 512
     executor.collective_rpc.assert_not_called()
 
     EngineCore.collective_rpc(engine, "drain_flight_recorder")

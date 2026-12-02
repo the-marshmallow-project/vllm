@@ -240,30 +240,37 @@ def test_two_steps_in_flight(setup):
 
 
 def test_steps_record_the_budgets_in_force(setup):
-    """Steps of one run are attributed to the budgets a load test set between
-    them (`Scheduler.set_scheduler_budgets`)."""
+    """Steps are attributed to the budgets they were scheduled with, also when
+    a load test changes them while an earlier step is still in flight."""
     recorder, engine = setup
     scheduler = engine.scheduler
-    scheduler.outputs = [scheduler_output({"reply": 1}) for _ in range(2)]
-    for slots, holdback_s, warmup_tokens, token_budget in (
-        (4, 0.2, 1536, 4096),
-        (2, 0.0, None, 2048),
-    ):
-        scheduler.reply_first_prefill_slots = slots
-        scheduler.reply_first_holdback_s = holdback_s
-        scheduler.reply_first_warmup_tokens = warmup_tokens
-        scheduler.max_num_scheduled_tokens = token_budget
-        so = scheduler.schedule()
+    so1, so2 = scheduler_output({"reply": 1}), scheduler_output({"reply": 1})
+    scheduler.outputs = [so1, so2]
+    old, new = (4, 0.2, 1536, 4096), (2, 0.0, None, 2048)
+
+    def set_budgets(budgets):
+        (
+            scheduler.reply_first_prefill_slots,
+            scheduler.reply_first_holdback_s,
+            scheduler.reply_first_warmup_tokens,
+            scheduler.max_num_scheduled_tokens,
+        ) = budgets
+
+    # Async scheduling: step 2 is scheduled after the change and before step
+    # 1's output is processed.
+    set_budgets(old)
+    scheduler.schedule()
+    set_budgets(new)
+    scheduler.schedule()
+    for so in (so1, so2):
         engine._wait_for_output("future")
         scheduler.update_from_output(so, None)
 
     names = ("rf_warmup_slots", "rf_holdback_s", "rf_warmup_tokens", "token_budget")
     rows = recorder.drain()["steps"]
-    assert [tuple(col(row, name) for name in names) for row in rows] == [
-        (4, 0.2, 1536, 4096),
-        (2, 0.0, None, 2048),
-    ]
-    assert col(rows[1], "budget_left") == 2047
+    assert [tuple(col(row, name) for name in names) for row in rows] == [old, new]
+    assert [col(row, "budget_left") for row in rows] == [4095, 2047]
+    assert recorder.next_step == 2
 
 
 def test_gpu_timing_is_read_at_drains_without_blocking(setup):

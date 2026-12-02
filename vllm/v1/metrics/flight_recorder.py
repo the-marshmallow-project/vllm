@@ -91,7 +91,7 @@ STEP_COLUMNS = (
     "stop_reason",
     "budget_left",
     "reply_work",
-    # Budgets in force this step (`Scheduler.set_scheduler_budgets`).
+    # Budgets in force this step (`vllm.v1.core.sched.budgets`).
     "rf_warmup_slots",
     "rf_holdback_s",
     "rf_warmup_tokens",
@@ -921,6 +921,11 @@ class FlightRecorder:
         self._copies.append((time.monotonic(), is_store, num_blocks, pair))
 
     # ------------------------------------------------------------------ output
+
+    @property
+    def next_step(self) -> int:
+        """The `step` of the next row recorded."""
+        return self._step
 
     def drain(self) -> dict[str, Any]:
         """Return and clear the rows gathered since the last drain."""
