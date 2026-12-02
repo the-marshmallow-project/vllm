@@ -39,8 +39,10 @@ class FakePool:
         return len(blocks)
 
 
-def block(name):
-    return SimpleNamespace(name=name, block_hash=f"h-{name}", is_null=False)
+def block(name, tokens=None):
+    return SimpleNamespace(
+        name=name, block_hash=f"h-{name}", block_hash_num_tokens=tokens, is_null=False
+    )
 
 
 def request(session, *tokens):
@@ -59,7 +61,9 @@ def test_a_rewritten_tail_is_dropped_once(branches):
     tracker, pool = branches
     old = request("s", 1, 2, 3, 4, 5, 6)  # 6 hash blocks: 96 tokens
     full = [block(f"f{i}") for i in range(3)]  # 32-token blocks
-    null = SimpleNamespace(name="null", block_hash=None, is_null=True)
+    null = SimpleNamespace(
+        name="null", block_hash=None, block_hash_num_tokens=None, is_null=True
+    )
     window = [null] * 3 + [block(f"w{i}") for i in range(3, 6)]  # 16-token blocks
     tracker.on_request_finished(old, [full, window])
 
@@ -87,6 +91,16 @@ def test_an_earlier_divergence_drops_more(branches):
         ["f2"],
         ["f0", "f1"],
     ]
+
+
+def test_a_partial_entry_before_the_divergence_stays(branches):
+    tracker, pool = branches
+    # Group 0's last block holds a partial entry for the first 48 tokens.
+    full = [block("f0"), block("f1", tokens=48)]
+    tracker.on_request_finished(request("s", 1, 2, 3), [full, []])
+    assert tracker.on_new_request(request("s", 1, 2, 3, 4)) == 0  # extends it
+    assert tracker.on_new_request(request("s", 1, 2, 9)) == 1  # at token 32
+    assert [[b.name for b, _ in drop] for drop in pool.dropped] == [["f1"]]
 
 
 def test_extensions_other_families_and_sessions_drop_nothing(branches):
