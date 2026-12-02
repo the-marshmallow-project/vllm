@@ -126,6 +126,12 @@ HANDSHAKE_TIMEOUT_MINS = 5
 
 _R = TypeVar("_R")  # Return type for collective_rpc
 
+# `collective_rpc` methods that run on the scheduler, in dev mode only (see
+# `Scheduler.set_scheduler_budgets`).
+SCHEDULER_DEV_RPC_METHODS = frozenset(
+    {"get_scheduler_budgets", "set_scheduler_budgets"}
+)
+
 
 class EngineCore:
     """Inner loop of vLLM's Engine."""
@@ -1248,6 +1254,11 @@ class EngineCore:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        if isinstance(method, str) and method in SCHEDULER_DEV_RPC_METHODS:
+            # Served by this engine's scheduler, which no worker holds.
+            if not envs.VLLM_SERVER_DEV_MODE:
+                raise RuntimeError(f"{method} requires VLLM_SERVER_DEV_MODE=1")
+            return [getattr(self.scheduler, method)(*args, **(kwargs or {}))]
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
     def set_weight_version(self, weight_version: str) -> None:

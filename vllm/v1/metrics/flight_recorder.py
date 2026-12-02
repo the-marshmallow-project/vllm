@@ -91,6 +91,11 @@ STEP_COLUMNS = (
     "stop_reason",
     "budget_left",
     "reply_work",
+    # Budgets in force this step (`Scheduler.set_scheduler_budgets`).
+    "rf_warmup_slots",
+    "rf_holdback_s",
+    "rf_warmup_tokens",
+    "token_budget",
     # KV cache: free blocks after scheduling, blocks evicted per KV cache
     # group during scheduling, usage from the scheduler stats.
     "kv_free_blocks",
@@ -559,6 +564,10 @@ class FlightRecorder:
                 or any(not request.prefill_only for request in scheduler.running)
             )
         )
+        row[_S["rf_warmup_slots"]] = scheduler.reply_first_prefill_slots
+        row[_S["rf_holdback_s"]] = scheduler.reply_first_holdback_s
+        row[_S["rf_warmup_tokens"]] = scheduler.reply_first_warmup_tokens
+        row[_S["token_budget"]] = scheduler.max_num_scheduled_tokens
         row[_S["kv_free_blocks"]] = (
             scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
         )

@@ -843,6 +843,110 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def _started_max_num_scheduled_tokens(self) -> int:
+        config = self.scheduler_config
+        if config.max_num_scheduled_tokens is not None:
+            return config.max_num_scheduled_tokens
+        return config.max_num_batched_tokens
+
+    def get_scheduler_budgets(self) -> dict[str, Any]:
+        """The reply-first warm-up budget and the step token budget in force.
+
+        `max_num_scheduled_tokens_limit` is the value the server started with,
+        the most `set_scheduler_budgets` accepts.
+        """
+        return {
+            "reply_first": self.reply_first,
+            "warmup_slots": self.reply_first_prefill_slots,
+            "holdback_s": self.reply_first_holdback_s,
+            "warmup_tokens": self.reply_first_warmup_tokens,
+            "max_num_scheduled_tokens": self.max_num_scheduled_tokens,
+            "max_num_scheduled_tokens_limit": (
+                self._started_max_num_scheduled_tokens()
+            ),
+        }
+
+    def set_scheduler_budgets(self, **budgets: Any) -> dict[str, Any]:
+        """Change the budgets that `get_scheduler_budgets` reports, for
+        development-mode load tests (`EngineCore.collective_rpc`).
+
+        Keys: `warmup_slots`, `holdback_s`, `warmup_tokens` (None: a
+        sixteenth of the step's token budget, up to 512) and
+        `max_num_scheduled_tokens`, from `max_num_seqs` (`max_model_len`
+        without chunked prefill) up to the value the server started with:
+        buffers, graphs and the memory profile are sized for that value.
+        Every value is checked before any applies, and the next `schedule()`
+        uses them. Returns the budgets in force.
+        """
+
+        def integer(key: str, low: int, high: int | None = None) -> int:
+            value = budgets[key]
+            if (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < low
+                or (high is not None and value > high)
+            ):
+                bound = f"[{low}, {high}]" if high is not None else f">= {low}"
+                raise ValueError(f"{key} must be an integer {bound}, got {value!r}")
+            return value
+
+        unknown = budgets.keys() - {
+            "warmup_slots",
+            "holdback_s",
+            "warmup_tokens",
+            "max_num_scheduled_tokens",
+        }
+        if unknown:
+            raise ValueError(f"Unknown scheduler budgets: {sorted(unknown)}")
+        reply_first_keys = budgets.keys() & {
+            "warmup_slots",
+            "holdback_s",
+            "warmup_tokens",
+        }
+        if reply_first_keys and not self.reply_first:
+            raise ValueError(
+                f"Reply-first scheduling is off; cannot set {sorted(reply_first_keys)}"
+            )
+
+        changes: dict[str, Any] = {}
+        if "warmup_slots" in budgets:
+            changes["reply_first_prefill_slots"] = integer(
+                "warmup_slots", 1, self.max_num_active_reqs
+            )
+        if "holdback_s" in budgets:
+            holdback_s = budgets["holdback_s"]
+            if (
+                not isinstance(holdback_s, int | float)
+                or isinstance(holdback_s, bool)
+                or not 0 <= holdback_s < float("inf")
+            ):
+                raise ValueError(
+                    f"holdback_s must be a finite number >= 0, got {holdback_s!r}"
+                )
+            changes["reply_first_holdback_s"] = float(holdback_s)
+        if "warmup_tokens" in budgets:
+            changes["reply_first_warmup_tokens"] = (
+                None
+                if budgets["warmup_tokens"] is None
+                else integer("warmup_tokens", 1)
+            )
+        if "max_num_scheduled_tokens" in budgets:
+            low = self.max_num_running_reqs
+            if not self.scheduler_config.enable_chunked_prefill:
+                low = max(low, self.max_model_len)
+            changes["max_num_scheduled_tokens"] = integer(
+                "max_num_scheduled_tokens",
+                low,
+                self._started_max_num_scheduled_tokens(),
+            )
+
+        for name, value in changes.items():
+            setattr(self, name, value)
+        current = self.get_scheduler_budgets()
+        logger.info("Scheduler budgets set: %s", current)
+        return current
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:

@@ -9176,3 +9176,104 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
     )
     assert scheduler.schedule().encoder_input_updates == {request.request_id: {1: None}}
     assert request.mm_features[0].data is handle
+
+
+def _warmups(*req_ids: str, num_tokens: int) -> list[Request]:
+    return create_requests(
+        num_requests=len(req_ids),
+        num_tokens=num_tokens,
+        req_ids=list(req_ids),
+        sampling_params=SamplingParams(max_tokens=1, prefill_only=True),
+    )
+
+
+def test_scheduler_budgets_apply_from_the_next_step():
+    """A load test compares budgets inside one server: a change applies to the
+    next `schedule()` while requests run."""
+    scheduler = create_scheduler(max_num_batched_tokens=1024)
+    assert scheduler.reply_first
+    (reply,) = create_requests(num_requests=1, num_tokens=1100, req_ids=["reply"])
+    for request in (reply, *_warmups("w0", "w1", num_tokens=1000)):
+        scheduler.add_request(request)
+
+    # The platform's default budget holds the new warm-ups back for 1 s.
+    assert scheduler.schedule().num_scheduled_tokens == {"reply": 1024}
+
+    budgets = scheduler.set_scheduler_budgets(
+        warmup_slots=1, holdback_s=0, warmup_tokens=64, max_num_scheduled_tokens=100
+    )
+    # The step budget caps the step; one warm-up slot admits only w0.
+    assert scheduler.schedule().num_scheduled_tokens == {"reply": 76, "w0": 24}
+    assert budgets == scheduler.get_scheduler_budgets()
+    assert budgets == {
+        "reply_first": True,
+        "warmup_slots": 1,
+        "holdback_s": 0.0,
+        "warmup_tokens": 64,
+        "max_num_scheduled_tokens": 100,
+        "max_num_scheduled_tokens_limit": 1024,
+    }
+
+
+@pytest.mark.parametrize(
+    "budgets",
+    [
+        {"warmup_slots": 0},
+        {"warmup_slots": 17},  # more than max_num_seqs
+        {"warmup_slots": True},
+        {"warmup_slots": 1.5},
+        {"holdback_s": -0.1},
+        {"holdback_s": float("inf")},
+        {"holdback_s": "1"},
+        {"warmup_tokens": 0},
+        {"max_num_scheduled_tokens": 1025},  # above the value the server started with
+        {"max_num_scheduled_tokens": 15},  # below max_num_seqs
+        {"max_num_batched_tokens": 512},
+        # Nothing applies when one value is refused.
+        {"warmup_slots": 2, "max_num_scheduled_tokens": 4096},
+    ],
+)
+def test_set_scheduler_budgets_refuses_invalid_values(budgets):
+    scheduler = create_scheduler(max_num_seqs=16, max_num_batched_tokens=1024)
+    before = scheduler.get_scheduler_budgets()
+    with pytest.raises(ValueError):
+        scheduler.set_scheduler_budgets(**budgets)
+    assert scheduler.get_scheduler_budgets() == before
+
+
+def test_set_scheduler_budgets_without_reply_first():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024, prefill_schedule_interval=2
+    )
+    assert not scheduler.reply_first
+    with pytest.raises(ValueError, match="Reply-first scheduling is off"):
+        scheduler.set_scheduler_budgets(warmup_slots=2)
+    budgets = scheduler.set_scheduler_budgets(max_num_scheduled_tokens=512)
+    assert budgets["max_num_scheduled_tokens"] == 512
+
+
+def test_scheduler_budget_rpcs_need_dev_mode(monkeypatch):
+    """`collective_rpc` serves the budget calls from the engine's scheduler in
+    dev mode only, and passes every other method to the workers."""
+    scheduler = create_scheduler(max_num_batched_tokens=1024)
+    executor = Mock()
+    engine = SimpleNamespace(scheduler=scheduler, model_executor=executor)
+
+    monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "0")
+    for method in ("get_scheduler_budgets", "set_scheduler_budgets"):
+        with pytest.raises(RuntimeError, match="VLLM_SERVER_DEV_MODE"):
+            EngineCore.collective_rpc(engine, method)
+    assert scheduler.max_num_scheduled_tokens == 1024
+
+    monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "1")
+    [budgets] = EngineCore.collective_rpc(
+        engine, "set_scheduler_budgets", kwargs={"max_num_scheduled_tokens": 512}
+    )
+    assert budgets["max_num_scheduled_tokens"] == 512
+    assert EngineCore.collective_rpc(engine, "get_scheduler_budgets") == [budgets]
+    executor.collective_rpc.assert_not_called()
+
+    EngineCore.collective_rpc(engine, "drain_flight_recorder")
+    executor.collective_rpc.assert_called_once_with(
+        "drain_flight_recorder", None, (), None
+    )
