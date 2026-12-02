@@ -787,7 +787,7 @@ def _rejection_kernel(
 @triton.jit
 def _seeded_resample_argmax(
     residual_logits,
-    block,
+    noise_keys,
     mask,
     resample_token_idx,
     expanded_idx_mapping_ptr,
@@ -799,7 +799,7 @@ def _seeded_resample_argmax(
 ):
     return gumbel_block_argmax(
         residual_logits,
-        block,
+        noise_keys,
         mask,
         resample_token_idx,
         expanded_idx_mapping_ptr,
@@ -856,6 +856,9 @@ def _resample_kernel(
     pos_ptr,
     # [num_logits]
     cumulative_log_p_ptr,
+    # [num_logits, V]
+    token_ids_ptr,
+    token_ids_stride,
     # [num_logits, CONTEXT_WIDTH]
     contexts_ptr,
     contexts_stride,
@@ -873,6 +876,7 @@ def _resample_kernel(
     WATERMARK: tl.constexpr,
     DEDUPLICATE_CONTEXTS: tl.constexpr,
     SKIP_MASKED_BLOCKS: tl.constexpr,
+    HAS_TOKEN_IDS: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     resample_idx = tl.load(rejected_step_ptr + req_idx)
@@ -1000,7 +1004,14 @@ def _resample_kernel(
             float("-inf"),
         ).to(tl.float32)
 
-    # Resample the rejected/bonus token.
+    # Resample the rejected/bonus token. The Gumbel noise is keyed by token id.
+    noise_keys = block
+    if HAS_TOKEN_IDS:
+        noise_keys = tl.load(
+            token_ids_ptr + resample_token_idx * token_ids_stride + block,
+            mask=mask,
+            other=0,
+        )
     if WATERMARK:
         # Padded and greedy rows retain the stock draw.
         if is_watermarked & (temp != 0.0) & ~skip_watermarking:
@@ -1019,7 +1030,7 @@ def _resample_kernel(
         else:
             value, idx = _seeded_resample_argmax(
                 residual_logits,
-                block,
+                noise_keys,
                 mask,
                 resample_token_idx,
                 expanded_idx_mapping_ptr,
@@ -1032,7 +1043,7 @@ def _resample_kernel(
     else:
         value, idx = _seeded_resample_argmax(
             residual_logits,
-            block,
+            noise_keys,
             mask,
             resample_token_idx,
             expanded_idx_mapping_ptr,
@@ -1155,8 +1166,22 @@ def rejection_sample(
     fly_entropy_threshold: float = 0.3,
     fly_entropy_top_k: int = 3,
     skip_masked_vocab_blocks: bool = False,
+    token_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Verifies the drafts against the target logits.
+
+    With token_ids ([num_logits, V], contiguous), column j of a target logits
+    row is token token_ids[row, j]: draft_sampled and the returned tokens are
+    columns, and the Gumbel noise of a resampled column is that of its token.
+    Only for one-hot drafts without watermarking.
+    """
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
+    assert token_ids is None or (
+        draft_logits_cache is None
+        and contexts is None
+        and token_ids.shape == target_logits.shape
+        and token_ids.is_contiguous()
+    )
     draft_logits = None
     draft_logits_row_mapping = None
     if draft_logits_cache is not None:
@@ -1427,6 +1452,8 @@ def rejection_sample(
         seed,
         pos,
         cumulative_log_p,
+        token_ids,
+        token_ids.stride(0) if token_ids is not None else 0,
         contexts,
         contexts_stride,
         watermarking_bytes,
@@ -1442,6 +1469,7 @@ def rejection_sample(
         WATERMARK=watermark,
         DEDUPLICATE_CONTEXTS=watermarking_skip_mask is not None,
         SKIP_MASKED_BLOCKS=skip_masked_vocab_blocks,
+        HAS_TOKEN_IDS=token_ids is not None,
     )
 
     # Insert the resampled tokens into the output sampled.

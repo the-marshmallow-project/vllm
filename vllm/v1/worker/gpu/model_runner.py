@@ -171,6 +171,7 @@ from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_proce
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.top_k_first import soft_cap_preserves_order
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
@@ -243,6 +244,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.vocab_size = self.model_config.get_vocab_size()
         self.allowed_rows_model: nn.Module | None = None
+        # The model's final soft-cap, when speculative verification can take the
+        # logits before it (RejectionSampler.verify_top_k_first).
+        self.top_k_first_soft_cap: float | None = None
         self.suppressed_output_ids: frozenset[int] = frozenset()
         self.max_model_len = self.model_config.max_model_len
         self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
@@ -447,6 +451,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.suppressed_output_ids = frozenset(
                     getattr(self.model, "_suppress_token_ids", None) or ()
                 )
+            if (
+                hasattr(self.model, "compute_logits_before_soft_cap")
+                and language_model.logits_processor.soft_cap is not None
+                and language_model.lm_head.tp_size == 1
+                and language_model.logits_processor.head_dtype is None
+                and language_model.logits_processor.scale == 1.0
+                and self.lora_config is None
+                and soft_cap_preserves_order(
+                    self.model_config.dtype,
+                    self.device,
+                    language_model.logits_processor.soft_cap,
+                )
+            ):
+                self.top_k_first_soft_cap = language_model.logits_processor.soft_cap
             if self.lora_config:
                 self.model = self.load_lora_model(
                     self.model, self.vllm_config, self.device
@@ -571,6 +589,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     watermark_key=speculative_target_watermark_key(
                         self.vllm_config.watermark_config
                     ),
+                    soft_cap=self.top_k_first_soft_cap
+                    if draft_logits is None
+                    else None,
                 )
             self.prompt_logprobs_worker = PromptLogprobsWorker(
                 self.max_num_reqs,
@@ -1812,6 +1833,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     allowed_output.num_sampled,
                     allowed_output.num_rejected,
                 )
+        verify_top_k_first = (
+            grammar_output is None
+            and self.batch_sharder is None
+            and input_batch.num_draft_tokens > 0
+            and self.rejection_sampler is not None
+            and self.rejection_sampler.can_verify_top_k_first(input_batch)
+        )
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:
@@ -1833,7 +1861,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            if verify_top_k_first:
+                logits = self.model.compute_logits_before_soft_cap(sample_hidden_states)
+            else:
+                logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         # A diffusion prefill has no logit rows even when a bitmask row
         # arrived for it.
@@ -1852,6 +1883,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # This rank owns no requests this step. It contributes an
             # all-padding block to the gather below.
             sampler_output = None
+        elif verify_top_k_first:
+            assert self.rejection_sampler is not None
+            sampler_output = self.rejection_sampler.verify_top_k_first(
+                logits, input_batch
+            )
         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
             sampler_output = self.sampler(logits, input_batch)

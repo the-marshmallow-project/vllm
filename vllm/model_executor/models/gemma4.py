@@ -1682,15 +1682,21 @@ class Gemma4ForCausalLM(
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def compute_logits_before_soft_cap(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """compute_logits without the final soft-cap, for a sampler that
+        applies it to the logits it keeps."""
+        return self.logits_processor(self.lm_head, hidden_states, skip_soft_cap=True)
+
     def compute_allowed_argmax(
         self,
         hidden_states: torch.Tensor,
         row_ids: torch.Tensor,
         row_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = F.linear(
-            hidden_states, self.lm_head.weight.index_select(0, row_ids)
-        )
+        logits = F.linear(hidden_states, self.lm_head.weight.index_select(0, row_ids))
         soft_cap = self.logits_processor.soft_cap
         if soft_cap is not None:
             logits = logits / soft_cap

@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from vllm.config import SpeculativeConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
@@ -19,6 +20,10 @@ from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.top_k_first import (
+    apply_top_p,
+    select_top_k_soft_capped,
+)
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     rejection_sample,
@@ -31,6 +36,10 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
 # its traffic entirely.
 MAX_CHUNK_BYTES = 2**30  # 1GB
 _FP32_BYTES = 4
+
+# Largest top-k verified from a top-k selection: past it, the selected rows are
+# no longer much narrower than the vocabulary.
+MAX_TOP_K_FIRST = 1024
 
 
 def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
@@ -149,6 +158,32 @@ def gather_draft_sampled(
     return draft_sampled, pos
 
 
+def _draft_columns(
+    token_ids: torch.Tensor, draft_sampled: torch.Tensor
+) -> torch.Tensor:
+    """Each draft's column in the token ids of the row verifying it, the row
+    before. A draft missing from that row gets the last column; -1 placeholders
+    stay -1."""
+    matches = token_ids[:-1] == draft_sampled[1:].unsqueeze(1)
+    columns = torch.where(
+        matches.any(dim=1), matches.int().argmax(dim=1), token_ids.shape[1] - 1
+    )
+    columns = torch.where(draft_sampled[1:] < 0, -1, columns)
+    return torch.cat([columns.new_full((1,), -1), columns])
+
+
+def _column_token_ids(
+    sampled: torch.Tensor, token_ids: torch.Tensor, cu_num_logits: torch.Tensor
+) -> torch.Tensor:
+    """Token ids of the columns rejection_sample returned; slot i of a request
+    holds a column of its i-th logits row."""
+    rows = cu_num_logits[:-1].unsqueeze(1) + torch.arange(
+        sampled.shape[1], device=sampled.device
+    )
+    rows = rows.clamp(max=token_ids.shape[0] - 1)
+    return token_ids[rows, sampled.clamp(0, token_ids.shape[1] - 1)]
+
+
 class RejectionSampler:
     def __init__(
         self,
@@ -157,6 +192,7 @@ class RejectionSampler:
         device: torch.device,
         *,
         watermark_key: int | None = None,
+        soft_cap: float | None = None,
     ):
         self.sampler = sampler
         self.watermark_key = watermark_key
@@ -184,6 +220,17 @@ class RejectionSampler:
         elif rejection_sample_method == "fly":
             assert spec_config.fly_window_size is not None
             self.fly_window_size = spec_config.fly_window_size
+        # The soft-cap of the raw logits verify_top_k_first takes, if it applies.
+        self.top_k_first_soft_cap = (
+            soft_cap
+            if rejection_sample_method == "standard"
+            and not self.enable_adaptive_verification
+            and watermark_key is None
+            and sampler.trace_replay_state is None
+            and not sampler.return_sampling_mask
+            and not sampler.compute_nans
+            else None
+        )
 
     def _get_logprobs_tensors(
         self,
@@ -425,6 +472,87 @@ class RejectionSampler:
             else None
         )
         return sampled, num_sampled, logprobs_tensors, sampling_mask_tensors
+
+    def can_verify_top_k_first(self, input_batch: InputBatch) -> bool:
+        """Whether verify_top_k_first can verify this batch."""
+        if self.top_k_first_soft_cap is None:
+            return False
+        idx_mapping_np = input_batch.idx_mapping_np
+        return (
+            bool(np.all(self.sampler.samples_top_k_only[idx_mapping_np]))
+            and self.sampler.get_logprobs_dims(idx_mapping_np) is None
+            and int(self.sampler.sampling_states.top_k.np[idx_mapping_np].max())
+            <= MAX_TOP_K_FIRST
+        )
+
+    def verify_top_k_first(
+        self, logits: torch.Tensor, input_batch: InputBatch
+    ) -> SamplerOutput:
+        """__call__ for raw logits, the soft-cap not yet applied.
+
+        Selects each row's top-k first, then soft-caps, applies temperature and
+        top-p, and verifies on those k logits only: the target probability of
+        every other token is zero, so acceptance and the residual are the same.
+        """
+        soft_cap = self.top_k_first_soft_cap
+        assert soft_cap is not None
+        draft_sampled, pos = gather_draft_sampled(
+            input_batch.input_ids,
+            input_batch.positions,
+            input_batch.logits_indices,
+            input_batch.expanded_idx_mapping,
+            input_batch.expanded_local_pos,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        states = self.sampler.sampling_states
+        expanded_idx_mapping = input_batch.expanded_idx_mapping
+        idx_mapping_np = input_batch.idx_mapping_np
+        token_ids, capped = select_top_k_soft_capped(
+            logits,
+            states.top_k.gpu[expanded_idx_mapping],
+            int(states.top_k.np[idx_mapping_np].max()),
+            soft_cap,
+        )
+        target_logits = capped.float()
+        states.apply_temperature(target_logits, expanded_idx_mapping, idx_mapping_np)
+        if np.any(states.top_p.np[idx_mapping_np] < 1.0):
+            target_logits = apply_top_p(
+                target_logits, states.top_p.gpu[expanded_idx_mapping]
+            )
+        # Drafts outside the top-k point at an extra, masked column.
+        target_logits = F.pad(target_logits, (0, 1), value=float("-inf"))
+        token_ids = F.pad(token_ids, (0, 1), value=logits.shape[1])
+
+        sampled, num_sampled = rejection_sample(
+            target_logits,
+            None,
+            _draft_columns(token_ids, draft_sampled),
+            input_batch.cu_num_logits,
+            pos,
+            input_batch.idx_mapping,
+            expanded_idx_mapping,
+            input_batch.expanded_local_pos,
+            states.temperature.gpu,
+            states.seeds.gpu,
+            self.num_speculative_steps,
+            use_fp64=self.sampler.use_fp64_gumbel,
+            token_ids=token_ids,
+        )
+        sampled = _column_token_ids(sampled, token_ids, input_batch.cu_num_logits)
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            num_sampled,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
 
     def __call__(
         self,

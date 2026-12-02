@@ -2371,7 +2371,19 @@ class Gemma4ForConditionalGeneration(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
-        logits = self.language_model.compute_logits(hidden_states)
+        return self._suppress_tokens(self.language_model.compute_logits(hidden_states))
+
+    def compute_logits_before_soft_cap(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """compute_logits without the final soft-cap, for a sampler that
+        applies it to the logits it keeps."""
+        return self._suppress_tokens(
+            self.language_model.compute_logits_before_soft_cap(hidden_states)
+        )
+
+    def _suppress_tokens(self, logits: torch.Tensor | None) -> torch.Tensor | None:
         if logits is not None and self._suppress_token_ids:
             # Cache a per-device index tensor for the (static) suppressed-token
             # set and use `index_fill_`, so neither the Python-list indices nor
