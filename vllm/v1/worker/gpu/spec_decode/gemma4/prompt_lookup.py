@@ -387,8 +387,6 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
                     return out
                 if (
                     np.any(skip_draft)
-                    # A Q-only drafter already drafts one token per request.
-                    and not getattr(self, "q_only_draft", False)
                     and can_compact_gemma4_prefill(
                         getattr(self, "model_state", None),
                         self.vllm_config.model_config,

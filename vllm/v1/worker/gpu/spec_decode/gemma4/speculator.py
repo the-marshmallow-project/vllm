@@ -217,70 +217,79 @@ class Gemma4Speculator(TargetDependentARSpeculator):
             ):
                 torch.index_select(backup, 0, packed.row_indices, out=table[:num_reqs])
                 table[num_reqs:].zero_()
-            batch_desc, _ = dispatch_cg_and_sync_dp(
-                self.prefill_cudagraph_manager,
-                num_reqs,
-                num_reqs,
-                uniform_token_count=1,
-                dp_size=self.dp_size,
-                dp_rank=self.dp_rank,
-            )
-            self.hidden_states[num_reqs : batch_desc.num_tokens].zero_()
-            self.input_buffers.input_ids[num_reqs : batch_desc.num_tokens].zero_()
-            self.input_buffers.positions[num_reqs : batch_desc.num_tokens].zero_()
-            self.input_buffers.is_padding[:num_reqs].fill_(False)
-            self.input_buffers.is_padding[num_reqs : batch_desc.num_tokens].fill_(True)
-            self._prepare_eplb_forward(num_reqs)
-            self.on_prefill_begin(num_reqs)
-            try:
-                slot_mappings = self.block_tables.compute_slot_mappings(
-                    packed.idx_mapping,
-                    self.input_buffers.query_start_loc[: num_reqs + 1],
-                    self.input_buffers.positions[:num_reqs],
-                    batch_desc.num_tokens,
-                )
-                metadata = self._build_uniform_attn_metadata(
-                    batch_desc=batch_desc,
-                    num_reqs=num_reqs,
-                    num_query_per_req=1,
-                    seq_lens_cpu_upper_bound=packed.seq_lens_cpu_upper_bound,
-                    step=0,
-                )
-                if batch_desc.cg_mode == CUDAGraphMode.FULL:
-                    assert self.prefill_cudagraph_manager is not None
-                    self.prefill_cudagraph_manager.run_fullgraph(batch_desc)
-                else:
-                    self._prefill(
-                        num_reqs,
-                        batch_desc.num_tokens,
-                        metadata,
-                        build_slot_mappings_by_layer(
-                            slot_mappings, self.kv_cache_config
-                        ),
-                        num_tokens_across_dp=None,
-                        cudagraph_runtime_mode=batch_desc.cg_mode,
-                    )
-            finally:
-                self.on_prefill_end(num_reqs)
-            if num_speculative_steps > 1:
-                self.hidden_states[num_reqs : self.max_num_reqs].zero_()
-                self.input_buffers.positions[num_reqs : self.max_num_reqs].zero_()
+            q_only = getattr(self, "q_only_draft", False)
+            if q_only:
+                # Draft step 0 decodes from each request's last accepted token.
+                self.sample_src_positions[:num_reqs].copy_(packed.positions + 1)
                 self.sample_src_positions[num_reqs:].zero_()
-                _prepare_decode_inputs_kernel[(num_reqs + 1,)](
-                    self.draft_tokens[:num_reqs, 0],
-                    self.draft_tokens.stride(0),
-                    packed.target_seq_lens,
-                    packed.num_rejected,
-                    self.input_buffers.input_ids,
-                    self.input_buffers.positions,
-                    self.sample_src_positions,
-                    self.input_buffers.query_start_loc,
-                    self.input_buffers.seq_lens,
-                    self.max_model_len,
-                    self.max_num_reqs,
-                    BLOCK_SIZE=1024,
-                    ADVANCE_DRAFT_POSITIONS=False,
+            else:
+                batch_desc, _ = dispatch_cg_and_sync_dp(
+                    self.prefill_cudagraph_manager,
+                    num_reqs,
+                    num_reqs,
+                    uniform_token_count=1,
+                    dp_size=self.dp_size,
+                    dp_rank=self.dp_rank,
                 )
+                self.hidden_states[num_reqs : batch_desc.num_tokens].zero_()
+                self.input_buffers.input_ids[num_reqs : batch_desc.num_tokens].zero_()
+                self.input_buffers.positions[num_reqs : batch_desc.num_tokens].zero_()
+                self.input_buffers.is_padding[:num_reqs].fill_(False)
+                self.input_buffers.is_padding[num_reqs : batch_desc.num_tokens].fill_(
+                    True
+                )
+                self._prepare_eplb_forward(num_reqs)
+                self.on_prefill_begin(num_reqs)
+                try:
+                    slot_mappings = self.block_tables.compute_slot_mappings(
+                        packed.idx_mapping,
+                        self.input_buffers.query_start_loc[: num_reqs + 1],
+                        self.input_buffers.positions[:num_reqs],
+                        batch_desc.num_tokens,
+                    )
+                    metadata = self._build_uniform_attn_metadata(
+                        batch_desc=batch_desc,
+                        num_reqs=num_reqs,
+                        num_query_per_req=1,
+                        seq_lens_cpu_upper_bound=packed.seq_lens_cpu_upper_bound,
+                        step=0,
+                    )
+                    if batch_desc.cg_mode == CUDAGraphMode.FULL:
+                        assert self.prefill_cudagraph_manager is not None
+                        self.prefill_cudagraph_manager.run_fullgraph(batch_desc)
+                    else:
+                        self._prefill(
+                            num_reqs,
+                            batch_desc.num_tokens,
+                            metadata,
+                            build_slot_mappings_by_layer(
+                                slot_mappings, self.kv_cache_config
+                            ),
+                            num_tokens_across_dp=None,
+                            cudagraph_runtime_mode=batch_desc.cg_mode,
+                        )
+                finally:
+                    self.on_prefill_end(num_reqs)
+            if num_speculative_steps > (0 if q_only else 1):
+                if not q_only:
+                    self.hidden_states[num_reqs : self.max_num_reqs].zero_()
+                    self.input_buffers.positions[num_reqs : self.max_num_reqs].zero_()
+                    self.sample_src_positions[num_reqs:].zero_()
+                    _prepare_decode_inputs_kernel[(num_reqs + 1,)](
+                        self.draft_tokens[:num_reqs, 0],
+                        self.draft_tokens.stride(0),
+                        packed.target_seq_lens,
+                        packed.num_rejected,
+                        self.input_buffers.input_ids,
+                        self.input_buffers.positions,
+                        self.sample_src_positions,
+                        self.input_buffers.query_start_loc,
+                        self.input_buffers.seq_lens,
+                        self.max_model_len,
+                        self.max_num_reqs,
+                        BLOCK_SIZE=1024,
+                        ADVANCE_DRAFT_POSITIONS=False,
+                    )
                 batch_desc, _ = dispatch_cg_and_sync_dp(
                     self.decode_cudagraph_manager,
                     num_reqs,
