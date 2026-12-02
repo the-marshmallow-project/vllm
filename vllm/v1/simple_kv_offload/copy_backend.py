@@ -11,6 +11,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.metrics import flight_recorder
 from vllm.v1.simple_kv_offload.cuda_mem_ops import (
     CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
     CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
@@ -108,6 +109,7 @@ class DmaCopyBackend:
         store_stream: torch.cuda.Stream,
     ) -> None:
         current_platform.set_device(device)
+        flight = flight_recorder.get()
         while True:
             item = q.get()
             if item is None:
@@ -124,7 +126,15 @@ class DmaCopyBackend:
             stream = store_stream if is_store else load_stream
             if wait_event is not None:
                 stream.wait_event(wait_event)
+            timed = flight is not None and flight.active
+            if timed:
+                copy_start = torch.cuda.Event(enable_timing=True)
+                copy_start.record(stream)
             copy_blocks(src_blocks, dst_blocks, params)
+            if timed:
+                copy_end = torch.cuda.Event(enable_timing=True)
+                copy_end.record(stream)
+                flight.on_copy(is_store, len(src_blocks), copy_start, copy_end)
             event = torch.Event()
             event.record(stream)
             events_list.append((event_idx, event))
