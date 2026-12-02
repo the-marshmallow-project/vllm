@@ -25,8 +25,9 @@ class _Finished:
 
     block_hashes: list[Any]
     # Per KV cache group: (position in the group's block list, block, its hash
-    # when the request finished).
-    groups: list[list[tuple[int, Any, Any]]]
+    # and the prompt tokens a partial block's hash covers, when the request
+    # finished).
+    groups: list[list[tuple[int, Any, Any, int | None]]]
 
 
 def common_prefix(a: Sequence[Any], b: Sequence[Any]) -> int:
@@ -89,7 +90,7 @@ class DeadBranches:
             return
         groups = [
             [
-                (index, block, block.block_hash)
+                (index, block, block.block_hash, block.block_hash_num_tokens)
                 for index, block in enumerate(group)
                 if block.block_hash is not None and not block.is_null
             ]
@@ -109,16 +110,24 @@ class DeadBranches:
         if finished is None:
             return 0
         common = common_prefix(finished.block_hashes, request.block_hashes)
+        if common == len(finished.block_hashes):
+            # The new prompt extends the old one: every cached block is on it.
+            return 0
         divergence = common * self._hash_block_size
         dead = []
         for g, entries in enumerate(finished.groups):
             # A block holding any token at or past the divergence holds the old
-            # prompt's tokens there, so the new prompt can't match it.
+            # prompt's tokens there, so the new prompt can't match it, unless
+            # it is a partial entry that ends before the divergence.
             first_dead = divergence // self._group_block_sizes[g]
-            dead.extend(
-                (block, h) for index, block, h in entries if index >= first_dead
-            )
-            finished.groups[g] = [entry for entry in entries if entry[0] < first_dead]
+            alive = []
+            for entry in entries:
+                index, block, h, tokens = entry
+                if index >= first_dead and (tokens is None or tokens > divergence):
+                    dead.append((block, h))
+                else:
+                    alive.append(entry)
+            finished.groups[g] = alive
         finished.block_hashes = finished.block_hashes[:common]
         dropped = self._block_pool.drop_cached_blocks(dead) if dead else 0
         self.dropped_blocks += dropped
