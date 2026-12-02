@@ -23,31 +23,39 @@ class FakeClock:
         self.completed_ms = 0.0  # the GPU has run up to here
 
 
-class FakeEvent:
-    """CUDA event stand-in: records the clock, completes when the GPU passes it."""
+class FakeCuda:
+    """`CudaEvents` stand-in: an event completes once the GPU clock passes it."""
 
-    clock: FakeClock
+    def __init__(self, clock):
+        self.clock = clock
+        self.recorded: dict[int, float] = {}
+        self.created = 0
 
-    def __init__(self, enable_timing=False):
-        self.at_ms = None
+    def create(self):
+        self.created += 1
+        return self.created
 
-    def record(self, stream=None):
-        self.at_ms = self.clock.now_ms
+    def record(self, event, stream):
+        self.recorded[event] = self.clock.now_ms
         self.clock.now_ms += 1.0
 
-    def query(self):
-        return self.at_ms is not None and self.at_ms <= self.clock.completed_ms
+    def done(self, event):
+        return self.recorded.get(event, float("inf")) <= self.clock.completed_ms
 
-    def elapsed_time(self, end):
-        assert self.query() and end.query(), "elapsed_time on an unfinished event"
-        return end.at_ms - self.at_ms
+    def elapsed_us(self, start, end):
+        assert self.done(start) and self.done(end), "elapsed on unfinished events"
+        return (self.recorded[end] - self.recorded[start]) * 1000
 
 
-def fake_torch(clock):
-    event = type("Event", (FakeEvent,), {"clock": clock})
-    return SimpleNamespace(
-        cuda=SimpleNamespace(Event=event, current_stream=lambda: "stream")
-    )
+FAKE_TORCH = SimpleNamespace(
+    cuda=SimpleNamespace(current_stream=lambda: SimpleNamespace(cuda_stream=7))
+)
+
+
+def use_fake_gpu(recorder, event_sets=3, copy_pairs=2):
+    clock = FakeClock()
+    recorder._init_gpu(FakeCuda(clock), FAKE_TORCH, event_sets, copy_pairs)
+    return clock
 
 
 def make_request(req_id, prompt, computed, *, prefill_only=False, max_tokens=64):
@@ -230,12 +238,10 @@ def test_two_steps_in_flight(setup):
     assert cost["schedule"] > 0 and cost["update"] > 0 and cost["wrappers"] > 0
 
 
-def test_gpu_timing_harvests_without_blocking(setup):
+def test_gpu_timing_is_read_at_drains_without_blocking(setup):
     recorder, engine = setup
     scheduler = engine.scheduler
-    clock = FakeClock()
-    recorder._torch = fake_torch(clock)
-    recorder._free_events = [recorder._new_event_set() for _ in range(3)]
+    clock = use_fake_gpu(recorder)
 
     def run_step(so):
         recorder.gpu_begin(so)
@@ -254,8 +260,7 @@ def test_gpu_timing_harvests_without_blocking(setup):
 
     # The GPU hasn't finished anything: rows stay until their events complete,
     # and nothing waits for them.
-    drained = recorder.drain()
-    assert drained["steps"] == []
+    assert recorder.drain()["steps"] == []
     assert recorder._rows[0][STEP_COLUMNS.index("gpu")] == GPU_PENDING
 
     clock.completed_ms = clock.now_ms
@@ -270,24 +275,41 @@ def test_gpu_timing_harvests_without_blocking(setup):
     assert len(recorder._free_events) == 2
 
 
-def test_cancel_and_pool_exhaustion(setup):
+def test_an_empty_pool_reclaims_finished_steps_before_skipping(setup):
     recorder, engine = setup
     scheduler = engine.scheduler
-    clock = FakeClock()
-    recorder._torch = fake_torch(clock)
-    recorder._free_events = []
+    clock = use_fake_gpu(recorder, event_sets=2)
+    outputs = [scheduler_output({"reply": 16}) for _ in range(4)]
+    scheduler.outputs = list(outputs)
+    for so in outputs[:2]:
+        scheduler.schedule()
+        recorder.gpu_begin(so)
+        recorder.gpu_forward_start(SimpleNamespace(name="FULL"), 16)
+        recorder.gpu_forward_end()
+        recorder.gpu_sample_end()
+        recorder.gpu_end()
+    scheduler.schedule()
+    recorder.gpu_begin(outputs[2])  # pool empty, nothing finished: skipped
+    assert recorder._pending[id(outputs[2])][STEP_COLUMNS.index("gpu")] == "skipped"
+    clock.completed_ms = clock.now_ms
+    scheduler.schedule()
+    recorder.gpu_begin(outputs[3])  # reclaims the first set; the second is held
+    assert recorder._pending[id(outputs[3])][STEP_COLUMNS.index("gpu")] == GPU_PENDING
+    assert recorder.hooks["gpu_no_free_events"] == 1
+
+
+def test_cancel_returns_the_events(setup):
+    recorder, engine = setup
+    scheduler = engine.scheduler
+    use_fake_gpu(recorder)
     so = scheduler_output({"reply": 16})
     scheduler.outputs = [so]
     scheduler.schedule()
     recorder.gpu_begin(so)
-    assert recorder._pending[id(so)][STEP_COLUMNS.index("gpu")] == "skipped"
-    assert recorder.hooks["gpu_no_free_events"] == 1
-
-    recorder._free_events = [recorder._new_event_set()]
-    recorder.gpu_begin(so)
+    assert len(recorder._free_events) == 2
     recorder.gpu_cancel()
     assert recorder._pending[id(so)][STEP_COLUMNS.index("gpu")] == GPU_NONE
-    assert len(recorder._free_events) == 1
+    assert len(recorder._free_events) == 3
 
 
 def test_request_rows_and_skips(setup):
@@ -378,20 +400,18 @@ def test_sidecar_lines_are_read_once_and_only_when_complete(setup):
 
 def test_drain_reads_finished_copies_and_keeps_pending_ones(setup):
     recorder, _ = setup
-    clock = FakeClock()
-    torch = fake_torch(clock)
-    done_start, done_end = torch.cuda.Event(), torch.cuda.Event()
-    done_start.record()
-    done_end.record()
+    assert recorder.copy_start(stream=3) is None  # before the GPU is set up
+    clock = use_fake_gpu(recorder, copy_pairs=2)
+    done = recorder.copy_start(stream=3)
+    recorder.copy_end(done, 3, True, 8)
     clock.completed_ms = clock.now_ms
-    late_start, late_end = torch.cuda.Event(), torch.cuda.Event()
-    late_start.record()
-    late_end.record()
-    recorder.on_copy(True, 8, done_start, done_end)
-    recorder.on_copy(False, 2, late_start, late_end)
+    late = recorder.copy_start(stream=3)
+    recorder.copy_end(late, 3, False, 2)
+    assert recorder.copy_start(stream=3) is None  # both pairs in use
 
     drained = recorder.drain()
     assert [row[1:] for row in drained["copies"]] == [[1, 8, 1000.0]]
     assert drained["cost_ns"]["drain"] > 0
     clock.completed_ms = clock.now_ms
     assert [row[1:] for row in recorder.drain()["copies"]] == [[0, 2, 1000.0]]
+    assert len(recorder._copy_free) == 2

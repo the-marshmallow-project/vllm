@@ -4,10 +4,10 @@
 
 Off unless ``VLLM_FLIGHT_RECORDER=1``. When on, the engine thread appends one
 row per engine step and one row per finished request to in-memory lists, and
-the model runner records CUDA events around each step's phases. The events are
-read back with the non-blocking ``Event.query()`` one or two steps later.
-Nothing on the engine thread synchronizes the GPU, writes to disk or takes a
-lock, and every row carries the time the recorder itself spent.
+the model runner records CUDA events around each step's phases (`CudaEvents`,
+driver calls that keep the GIL). Events are read back without blocking at each
+drain. Nothing on the engine thread synchronizes the GPU, writes to disk or
+takes a lock, and every row carries the time the recorder itself spent.
 
 ``drain()`` returns and clears what was gathered since the last call. A server
 in dev mode serves it at ``POST /collective_rpc
@@ -174,7 +174,6 @@ COST_CATEGORIES = ("schedule", "update", "wrappers", "gpu", "skip", "request", "
 _COST_SCHEDULE, _COST_UPDATE, _COST_WRAPPERS, _COST_GPU = 0, 1, 2, 3
 _COST_SKIP, _COST_REQUEST, _COST_DRAIN = 4, 5, 6
 
-_EVENT_POOL_SIZE = 16
 _MAX_ROWS = 500_000
 _PENDING_GPU_TIMEOUT_S = 30.0
 _SUMMARY_INTERVAL_S = 10.0
@@ -190,6 +189,65 @@ def _request_kind(request: "Request") -> str:
     return "short" if request.max_tokens == 1 else "reply"
 
 
+class CudaEvents:
+    """CUDA timing events through the driver API, called with the GIL held.
+
+    PyTorch releases the GIL around every event call. Taking it back after
+    another thread ran costs the engine thread far more than the call itself,
+    and more so under gVisor. ctypes' `PyDLL` keeps the GIL through the call.
+    Handles are the driver's `CUevent` and `CUstream`, the same values as the
+    runtime's `cudaEvent_t` and `cudaStream_t` (`torch.cuda.Stream.cuda_stream`).
+    The calling thread needs the device's context current, as any thread that
+    has run CUDA work through PyTorch has.
+    """
+
+    _NOT_READY = 600  # CUDA_ERROR_NOT_READY
+
+    def __init__(self) -> None:
+        import ctypes
+
+        lib = ctypes.PyDLL("libcuda.so.1")
+        handle, status = ctypes.c_void_p, ctypes.c_int
+        self._create = lib.cuEventCreate
+        self._create.argtypes = [ctypes.POINTER(handle), ctypes.c_uint]
+        self._create.restype = status
+        self._record = lib.cuEventRecord
+        self._record.argtypes = [handle, handle]
+        self._record.restype = status
+        self._query = lib.cuEventQuery
+        self._query.argtypes = [handle]
+        self._query.restype = status
+        self._elapsed = lib.cuEventElapsedTime
+        self._elapsed.argtypes = [ctypes.POINTER(ctypes.c_float), handle, handle]
+        self._elapsed.restype = status
+        self._ms = ctypes.c_float()
+        self._byref = ctypes.byref
+        self._handle = handle
+
+    def create(self) -> int:
+        event = self._handle()
+        if status := self._create(self._byref(event), 0):
+            raise RuntimeError(f"cuEventCreate failed with CUresult {status}")
+        return event.value
+
+    def record(self, event: int, stream: int) -> None:
+        if status := self._record(event, stream):
+            raise RuntimeError(f"cuEventRecord failed with CUresult {status}")
+
+    def done(self, event: int) -> bool:
+        status = self._query(event)
+        if status == self._NOT_READY:
+            return False
+        if status:
+            raise RuntimeError(f"cuEventQuery failed with CUresult {status}")
+        return True
+
+    def elapsed_us(self, start: int, end: int) -> float:
+        if status := self._elapsed(self._byref(self._ms), start, end):
+            raise RuntimeError(f"cuEventElapsedTime failed with CUresult {status}")
+        return self._ms.value * 1000
+
+
 class FlightRecorder:
     """Collects step, request and CPU-tier copy rows; see the module doc."""
 
@@ -203,7 +261,7 @@ class FlightRecorder:
         self._rows: deque[list[Any]] = deque()
         self._requests: list[list[Any]] = []
         self._req_state: dict[str, list[Any]] = {}
-        self._copies: deque[tuple] = deque()
+        self._copies: deque[tuple[float, bool, int, list[int]]] = deque()
         self._dropped = 0
         self._self_ns = 0
         self._cost_ns = [0] * len(COST_CATEGORIES)
@@ -231,13 +289,16 @@ class FlightRecorder:
         self._wait_inputs = 0
         self._last_exec_row: list[Any] | None = None
 
-        # GPU timing state, all on the engine thread.
+        # GPU timing state. Step events are used on the engine thread only; copy
+        # event pairs move between the copy thread and drains through a deque.
         self._torch: Any = None
-        self._free_events: list[list[Any]] = []
-        self._gpu_pending: deque[tuple[list[Any], list[Any]]] = deque()
-        self._gpu_prev: list[Any] | None = None
-        self._cur: tuple[list[Any], list[Any]] | None = None
-        self._stream: Any = None
+        self._cuda: CudaEvents | None = None
+        self._free_events: list[list[int]] = []
+        self._gpu_pending: deque[tuple[list[Any], list[int]]] = deque()
+        self._gpu_prev: list[int] | None = None
+        self._copy_free: deque[list[int]] = deque()
+        self._cur: tuple[list[Any], list[int]] | None = None
+        self._stream = 0
 
         self._last_summary = time.monotonic()
 
@@ -703,9 +764,21 @@ class FlightRecorder:
 
     # ---------------------------------------------------- model-runner hooks
 
-    def _new_event_set(self) -> list[Any]:
-        event = self._torch.cuda.Event
-        return [event(enable_timing=True) for _ in range(5)]
+    def _init_gpu(
+        self,
+        cuda: "CudaEvents | None" = None,
+        torch_module: Any = None,
+        event_sets: int = 512,
+        copy_pairs: int = 256,
+    ) -> None:
+        """Create the event pools on first use, on the engine thread."""
+        if torch_module is None:
+            import torch as torch_module
+        self._torch = torch_module
+        self._cuda = cuda if cuda is not None else CudaEvents()
+        create = self._cuda.create
+        self._free_events = [[create() for _ in range(5)] for _ in range(event_sets)]
+        self._copy_free.extend([create(), create()] for _ in range(copy_pairs))
 
     def gpu_begin(self, scheduler_output: "SchedulerOutput") -> None:
         """Start timing a step, before its input preparation."""
@@ -713,17 +786,14 @@ class FlightRecorder:
             return
         start = perf_counter_ns()
         try:
-            if self._torch is None:
-                import torch
-
-                self._torch = torch
-                self._free_events = [
-                    self._new_event_set() for _ in range(_EVENT_POOL_SIZE)
-                ]
+            if self._cuda is None:
+                self._init_gpu()
             if self._cur is not None:
                 self.gpu_cancel()
-            self._harvest()
             row = self._pending.get(id(scheduler_output))
+            if row is not None and not self._free_events:
+                # Steps are read back at drains; reclaim early without one.
+                self._harvest()
             if row is None:
                 pass
             elif not self._free_events:
@@ -731,9 +801,8 @@ class FlightRecorder:
                 self._count("gpu_no_free_events")
             else:
                 events = self._free_events.pop()
-                # One stream lookup a step: `record()` without one looks it up.
-                self._stream = self._torch.cuda.current_stream()
-                events[0].record(self._stream)
+                self._stream = self._torch.cuda.current_stream().cuda_stream
+                self._cuda.record(events[0], self._stream)
                 row[_S["gpu"]] = GPU_PENDING
                 self._cur = (row, events)
         except Exception:
@@ -759,7 +828,7 @@ class FlightRecorder:
             return
         start = perf_counter_ns()
         row, events = self._cur
-        events[1].record(self._stream)
+        self._cuda.record(events[1], self._stream)
         row[_S["cg_mode"]] = getattr(cg_mode, "name", str(cg_mode))
         row[_S["padded_tokens"]] = num_tokens_padded
         self._gpu_spent(start)
@@ -767,13 +836,13 @@ class FlightRecorder:
     def gpu_forward_end(self) -> None:
         if self._cur is not None:
             start = perf_counter_ns()
-            self._cur[1][2].record(self._stream)
+            self._cuda.record(self._cur[1][2], self._stream)
             self._gpu_spent(start)
 
     def gpu_sample_end(self) -> None:
         if self._cur is not None:
             start = perf_counter_ns()
-            self._cur[1][3].record(self._stream)
+            self._cuda.record(self._cur[1][3], self._stream)
             self._gpu_spent(start)
 
     def gpu_end(self) -> None:
@@ -783,43 +852,62 @@ class FlightRecorder:
         start = perf_counter_ns()
         row, events = self._cur
         self._cur = None
-        events[4].record(self._stream)
+        self._cuda.record(events[4], self._stream)
         self._gpu_pending.append((row, events))
         self._count("gpu_step")
         self._gpu_spent(start)
 
     def _harvest(self) -> None:
         """Read the GPU times of finished steps, without blocking."""
-        pending = self._gpu_pending
+        cuda, pending = self._cuda, self._gpu_pending
         while pending:
             row, events = pending[0]
-            if not events[4].query():
+            if not cuda.done(events[4]):
                 return
             pending.popleft()
-            row[_S["gpu_prep_us"]] = events[0].elapsed_time(events[1]) * 1000
-            row[_S["gpu_forward_us"]] = events[1].elapsed_time(events[2]) * 1000
-            row[_S["gpu_sample_us"]] = events[2].elapsed_time(events[3]) * 1000
-            row[_S["gpu_draft_us"]] = events[3].elapsed_time(events[4]) * 1000
+            row[_S["gpu_prep_us"]] = cuda.elapsed_us(events[0], events[1])
+            row[_S["gpu_forward_us"]] = cuda.elapsed_us(events[1], events[2])
+            row[_S["gpu_sample_us"]] = cuda.elapsed_us(events[2], events[3])
+            row[_S["gpu_draft_us"]] = cuda.elapsed_us(events[3], events[4])
             previous = self._gpu_prev
             if previous is not None:
-                row[_S["gpu_gap_us"]] = previous[4].elapsed_time(events[0]) * 1000
+                row[_S["gpu_gap_us"]] = cuda.elapsed_us(previous[4], events[0])
                 # Held until now: its end event was the gap's start.
                 self._free_events.append(previous)
             self._gpu_prev = events
             row[_S["gpu"]] = GPU_TIMED
 
-    # ---------------------------------------------------- CPU-tier copy hook
+    # ---------------------------------------------------- CPU-tier copy hooks
 
-    def on_copy(self, is_store: bool, num_blocks: int, start: Any, end: Any) -> None:
-        """Called on the copy thread with timing events around one copy."""
-        self._copies.append((time.monotonic(), is_store, num_blocks, start, end))
+    def copy_start(self, stream: int) -> list[int] | None:
+        """On the copy thread: mark a copy's start on `stream`.
+
+        Returns the event pair to pass to `copy_end`, or None when timing is off
+        or no pair is free.
+        """
+        if not self.active or self._cuda is None:
+            return None
+        try:
+            pair = self._copy_free.popleft()
+        except IndexError:
+            return None
+        self._cuda.record(pair[0], stream)
+        return pair
+
+    def copy_end(
+        self, pair: list[int], stream: int, is_store: bool, num_blocks: int
+    ) -> None:
+        """On the copy thread: mark the copy's end."""
+        self._cuda.record(pair[1], stream)
+        self._copies.append((time.monotonic(), is_store, num_blocks, pair))
 
     # ------------------------------------------------------------------ output
 
     def drain(self) -> dict[str, Any]:
         """Return and clear the rows gathered since the last drain."""
         start = perf_counter_ns()
-        self._harvest()
+        if self._cuda is not None:
+            self._harvest()
         now = time.monotonic()
         steps = []
         rows = self._rows
@@ -835,10 +923,11 @@ class FlightRecorder:
         pending_copies: deque[tuple] = deque()
         while self._copies:
             item = self._copies.popleft()
-            t, is_store, num_blocks, copy_start, copy_end = item
-            if copy_end.query():
-                gpu_us = copy_start.elapsed_time(copy_end) * 1000
+            t, is_store, num_blocks, pair = item
+            if self._cuda.done(pair[1]):
+                gpu_us = self._cuda.elapsed_us(pair[0], pair[1])
                 copies.append([t, int(is_store), num_blocks, gpu_us])
+                self._copy_free.append(pair)
             elif now - t < _PENDING_GPU_TIMEOUT_S:
                 pending_copies.append(item)
         self._copies.extendleft(reversed(pending_copies))
@@ -866,6 +955,8 @@ class FlightRecorder:
         }
 
     def _log_summary(self, now: float) -> None:
+        if self._cuda is not None:
+            self._harvest()
         window, self._window = self._window, []
         elapsed = now - self._last_summary
         self._last_summary = now
