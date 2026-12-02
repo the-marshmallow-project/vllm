@@ -6,16 +6,38 @@ Run as a script (``python -I flight_sidecar.py``) so it imports neither vLLM nor
 torch and never holds the engine's GIL. Every second it appends one JSON line to
 ``--out``: NVML readings sampled at ``--hz`` (SM and memory clocks, power, GPU
 and memory utilization, PCIe traffic, temperature, clock-event reasons) and the
-CPU share of each thread of the watched processes from ``/proc``. It exits when
-the first watched process does.
+CPU share of each thread of the watched processes from ``/proc``, which include
+the Rust frontend (``vllm-rs``) when it runs. It exits when the first watched
+process does, and on SIGINT or SIGTERM.
 """
 
 import argparse
 import json
 import os
+import signal
+import sys
 import time
 
 _CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+
+
+def _rust_frontend_pids() -> list[int]:
+    """Processes whose name starts with `vllm-rs`, the Rust frontend binary."""
+    pids: list[int] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/comm") as comm:
+                if comm.read().startswith("vllm-rs"):
+                    pids.append(int(entry))
+        except OSError:
+            continue
+    return pids
 
 
 def _thread_times(pid: int) -> dict[str, float]:
@@ -102,6 +124,9 @@ def main() -> None:
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--hz", type=float, default=20.0)
     args = parser.parse_args()
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    pids = args.pid + [pid for pid in _rust_frontend_pids() if pid not in args.pid]
 
     gpu = None
     error = None
@@ -117,7 +142,7 @@ def main() -> None:
                     "t": time.monotonic(),
                     "wall": time.time(),
                     "start": True,
-                    "pids": args.pid,
+                    "pids": pids,
                     "gpu_name": gpu.name if gpu else None,
                     "nvml_error": error,
                 }
@@ -125,7 +150,7 @@ def main() -> None:
             + "\n"
         )
         out.flush()
-        previous = {pid: _thread_times(pid) for pid in args.pid}
+        previous = {pid: _thread_times(pid) for pid in pids}
         previous_at = time.monotonic()
         while os.path.exists(f"/proc/{args.pid[0]}"):
             samples = []
@@ -140,7 +165,7 @@ def main() -> None:
             now = time.monotonic()
             elapsed = now - previous_at
             threads = {}
-            for pid in args.pid:
+            for pid in pids:
                 current = _thread_times(pid)
                 for key, seconds in current.items():
                     share = (seconds - previous[pid].get(key, seconds)) / elapsed

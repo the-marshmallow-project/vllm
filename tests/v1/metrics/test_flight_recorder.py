@@ -45,7 +45,9 @@ class FakeEvent:
 
 def fake_torch(clock):
     event = type("Event", (FakeEvent,), {"clock": clock})
-    return SimpleNamespace(cuda=SimpleNamespace(Event=event))
+    return SimpleNamespace(
+        cuda=SimpleNamespace(Event=event, current_stream=lambda: "stream")
+    )
 
 
 def make_request(req_id, prompt, computed, *, prefill_only=False, max_tokens=64):
@@ -224,6 +226,8 @@ def test_two_steps_in_flight(setup):
     assert col(first, "gpu") == GPU_NONE  # no model runner hooks in this test
     assert engine.handled == ["ADD", "ADD"]
     assert recorder.hooks["schedule"] == 2 and recorder.hooks["update"] == 2
+    cost = recorder.drain()["cost_ns"]
+    assert cost["schedule"] > 0 and cost["update"] > 0 and cost["wrappers"] > 0
 
 
 def test_gpu_timing_harvests_without_blocking(setup):

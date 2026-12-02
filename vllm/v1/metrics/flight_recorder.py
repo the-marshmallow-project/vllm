@@ -169,6 +169,11 @@ _R_ADDED, _R_FIRST, _R_STEPS, _R_PREFILL_STEPS = 0, 1, 2, 3
 _R_SKIPS = 4  # four skip counters
 _R_LOCAL, _R_EXTERNAL = 8, 9
 
+# Where the recorder's own engine-thread time goes, reported by `drain()`.
+COST_CATEGORIES = ("schedule", "update", "wrappers", "gpu", "skip", "request", "drain")
+_COST_SCHEDULE, _COST_UPDATE, _COST_WRAPPERS, _COST_GPU = 0, 1, 2, 3
+_COST_SKIP, _COST_REQUEST, _COST_DRAIN = 4, 5, 6
+
 _EVENT_POOL_SIZE = 16
 _MAX_ROWS = 500_000
 _PENDING_GPU_TIMEOUT_S = 30.0
@@ -201,6 +206,13 @@ class FlightRecorder:
         self._copies: deque[tuple] = deque()
         self._dropped = 0
         self._self_ns = 0
+        self._cost_ns = [0] * len(COST_CATEGORIES)
+        template: list[Any] = [0] * _NUM_STEP_COLUMNS
+        template[_S["cg_mode"]] = ""
+        template[_S["gpu"]] = GPU_NONE
+        for name in (*_GPU_TIME_COLUMNS, "kv_usage"):
+            template[_S[name]] = None
+        self._row_template = template
 
         # Counters for the step being scheduled.
         self.skips = [0, 0, 0, 0]
@@ -225,6 +237,7 @@ class FlightRecorder:
         self._gpu_pending: deque[tuple[list[Any], list[Any]]] = deque()
         self._gpu_prev: list[Any] | None = None
         self._cur: tuple[list[Any], list[Any]] | None = None
+        self._stream: Any = None
 
         self._last_summary = time.monotonic()
 
@@ -332,6 +345,7 @@ class FlightRecorder:
         executable = shutil.which("py-spy")
         if executable is None:
             return {"error": "py-spy is not installed"}
+        _allow_any_tracer()
         path = os.path.join(self._dir, f"pyspy-{os.getpid()}-{int(time.time())}.json")
         command = [
             executable, "record", "--pid", str(os.getpid()), "--nonblocking",
@@ -377,7 +391,9 @@ class FlightRecorder:
                 self._on_scheduled(args, scheduler_output, end - start)
             except Exception:
                 self._fail("schedule")
-            self._self_ns += perf_counter_ns() - end
+            spent = perf_counter_ns() - end
+            self._self_ns += spent
+            self._cost_ns[_COST_SCHEDULE] += spent
             return scheduler_output
 
         return wrapper
@@ -386,24 +402,19 @@ class FlightRecorder:
         self, args: tuple, scheduler_output: "SchedulerOutput", schedule_ns: int
     ) -> None:
         self._count("schedule")
-        row: list[Any] = [0] * _NUM_STEP_COLUMNS
+        row = self._row_template.copy()
         now = time.monotonic()
         row[_S["step"]] = self._step
         self._step += 1
         row[_S["t"]] = now
         row[_S["cpu_schedule_us"]] = schedule_ns / 1000
-        row[_S["cg_mode"]] = ""
-        row[_S["gpu"]] = GPU_NONE
-        for name in _GPU_TIME_COLUMNS:
-            row[_S[name]] = None
-        row[_S["kv_usage"]] = None
 
         scheduler = self._scheduler
         requests = scheduler.requests
         req_state = self._req_state
         num_reqs = tokens = 0
         prefill_reqs = prefill_tokens = decode_reqs = decode_tokens = 0
-        kinds = {"reply": [0, 0], "warmup": [0, 0], "short": [0, 0]}
+        warmup_reqs = warmup_tokens = short_reqs = short_tokens = 0
         for req_id, num in scheduler_output.num_scheduled_tokens.items():
             request = requests.get(req_id)
             if request is None:
@@ -428,9 +439,12 @@ class FlightRecorder:
             else:
                 decode_reqs += 1
                 decode_tokens += num
-            kind = kinds[_request_kind(request)]
-            kind[0] += 1
-            kind[1] += num
+            if request.prefill_only:
+                warmup_reqs += 1
+                warmup_tokens += num
+            elif request.max_tokens == 1:
+                short_reqs += 1
+                short_tokens += num
         row[_S["reqs"]] = num_reqs
         row[_S["tokens"]] = tokens
         row[_S["prefill_reqs"]] = prefill_reqs
@@ -440,9 +454,12 @@ class FlightRecorder:
         row[_S["spec_tokens"]] = sum(
             len(ids) for ids in scheduler_output.scheduled_spec_decode_tokens.values()
         )
-        for kind, (count, num) in kinds.items():
-            row[_S[f"{kind}_reqs"]] = count
-            row[_S[f"{kind}_tokens"]] = num
+        row[_S["warmup_reqs"]] = warmup_reqs
+        row[_S["warmup_tokens"]] = warmup_tokens
+        row[_S["short_reqs"]] = short_reqs
+        row[_S["short_tokens"]] = short_tokens
+        row[_S["reply_reqs"]] = num_reqs - warmup_reqs - short_reqs
+        row[_S["reply_tokens"]] = tokens - warmup_tokens - short_tokens
 
         num_running, num_waiting = scheduler.get_request_counts()
         row[_S["running"]] = num_running
@@ -498,7 +515,9 @@ class FlightRecorder:
                 self._on_updated(scheduler_output, outputs, end - start)
             except Exception:
                 self._fail("update_from_output")
-            self._self_ns += perf_counter_ns() - end
+            spent = perf_counter_ns() - end
+            self._self_ns += spent
+            self._cost_ns[_COST_UPDATE] += spent
             return outputs
 
         return wrapper
@@ -572,7 +591,9 @@ class FlightRecorder:
             if row is not None:
                 row[_S["cpu_execute_us"]] = (end - start) / 1000
             self._last_exec_row = row
-            self._self_ns += perf_counter_ns() - end
+            spent = perf_counter_ns() - end
+            self._self_ns += spent
+            self._cost_ns[_COST_WRAPPERS] += spent
             return result
 
         return wrapper
@@ -587,7 +608,9 @@ class FlightRecorder:
             row = self._last_exec_row
             if row is not None:
                 row[_S["cpu_sample_us"]] = (end - start) / 1000
-            self._self_ns += perf_counter_ns() - end
+            spent = perf_counter_ns() - end
+            self._self_ns += spent
+            self._cost_ns[_COST_WRAPPERS] += spent
             return result
 
         return wrapper
@@ -629,7 +652,9 @@ class FlightRecorder:
         if state is None:
             state = self._req_state[request.request_id] = _new_request_state()
         state[_R_SKIPS + reason] += 1
-        self._self_ns += perf_counter_ns() - start
+        spent = perf_counter_ns() - start
+        self._self_ns += spent
+        self._cost_ns[_COST_SKIP] += spent
 
     def on_request_freed(self, request: "Request") -> None:
         """Write the request's row as it leaves the scheduler."""
@@ -672,7 +697,9 @@ class FlightRecorder:
                 self._dropped += 1
         except Exception:
             self._fail("on_request_freed")
-        self._self_ns += perf_counter_ns() - start
+        spent = perf_counter_ns() - start
+        self._self_ns += spent
+        self._cost_ns[_COST_REQUEST] += spent
 
     # ---------------------------------------------------- model-runner hooks
 
@@ -704,12 +731,19 @@ class FlightRecorder:
                 self._count("gpu_no_free_events")
             else:
                 events = self._free_events.pop()
-                events[0].record()
+                # One stream lookup a step: `record()` without one looks it up.
+                self._stream = self._torch.cuda.current_stream()
+                events[0].record(self._stream)
                 row[_S["gpu"]] = GPU_PENDING
                 self._cur = (row, events)
         except Exception:
             self._fail("gpu_begin")
-        self._self_ns += perf_counter_ns() - start
+        self._gpu_spent(start)
+
+    def _gpu_spent(self, start: int) -> None:
+        spent = perf_counter_ns() - start
+        self._self_ns += spent
+        self._cost_ns[_COST_GPU] += spent
 
     def gpu_cancel(self) -> None:
         """Drop the current step's timing (no forward pass after all)."""
@@ -723,18 +757,24 @@ class FlightRecorder:
     def gpu_forward_start(self, cg_mode: Any, num_tokens_padded: int) -> None:
         if self._cur is None:
             return
+        start = perf_counter_ns()
         row, events = self._cur
-        events[1].record()
+        events[1].record(self._stream)
         row[_S["cg_mode"]] = getattr(cg_mode, "name", str(cg_mode))
         row[_S["padded_tokens"]] = num_tokens_padded
+        self._gpu_spent(start)
 
     def gpu_forward_end(self) -> None:
         if self._cur is not None:
-            self._cur[1][2].record()
+            start = perf_counter_ns()
+            self._cur[1][2].record(self._stream)
+            self._gpu_spent(start)
 
     def gpu_sample_end(self) -> None:
         if self._cur is not None:
-            self._cur[1][3].record()
+            start = perf_counter_ns()
+            self._cur[1][3].record(self._stream)
+            self._gpu_spent(start)
 
     def gpu_end(self) -> None:
         """End the step's timing, after its drafts were proposed."""
@@ -743,10 +783,10 @@ class FlightRecorder:
         start = perf_counter_ns()
         row, events = self._cur
         self._cur = None
-        events[4].record()
+        events[4].record(self._stream)
         self._gpu_pending.append((row, events))
         self._count("gpu_step")
-        self._self_ns += perf_counter_ns() - start
+        self._gpu_spent(start)
 
     def _harvest(self) -> None:
         """Read the GPU times of finished steps, without blocking."""
@@ -778,6 +818,7 @@ class FlightRecorder:
 
     def drain(self) -> dict[str, Any]:
         """Return and clear the rows gathered since the last drain."""
+        start = perf_counter_ns()
         self._harvest()
         now = time.monotonic()
         steps = []
@@ -803,12 +844,15 @@ class FlightRecorder:
                 pending_copies.append(item)
         self._copies.extendleft(reversed(pending_copies))
         self._count("drain")
+        self._cost_ns[_COST_DRAIN] += perf_counter_ns() - start
         return {
             "version": FORMAT_VERSION,
             "clock": {"wall": time.time(), "monotonic": now},
             "active": self.active,
             "info": self.info,
             "hooks": dict(self.hooks),
+            # Cumulative engine-thread time in recorder code, by category (ns).
+            "cost_ns": dict(zip(COST_CATEGORIES, self._cost_ns)),
             "dropped": self._dropped,
             "step_columns": STEP_COLUMNS,
             "steps": steps,
@@ -847,6 +891,23 @@ class FlightRecorder:
             median("self_us"),
             max((row[_S["self_us"]] for row in window), default=None),
         )
+
+
+def _allow_any_tracer() -> None:
+    """Let py-spy, a child of this process, read it.
+
+    With Yama's `ptrace_scope=1` (Modal's gVisor sets it), a process can only be
+    traced by its ancestors unless it names a tracer with `PR_SET_PTRACER`.
+    """
+    import ctypes
+
+    pr_set_ptracer, pr_set_ptracer_any = 0x59616D61, ctypes.c_ulong(2**64 - 1)
+    try:
+        ctypes.CDLL(None, use_errno=True).prctl(
+            pr_set_ptracer, pr_set_ptracer_any, 0, 0, 0
+        )
+    except (OSError, AttributeError):
+        logger.warning("Flight recorder: prctl(PR_SET_PTRACER) is unavailable")
 
 
 _recorder: FlightRecorder | None = None
