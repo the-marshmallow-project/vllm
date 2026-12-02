@@ -835,11 +835,10 @@ class FlightRecorder:
         pending_copies: deque[tuple] = deque()
         while self._copies:
             item = self._copies.popleft()
-            t, is_store, num_blocks, start, end = item
-            if end.query():
-                copies.append(
-                    [t, int(is_store), num_blocks, start.elapsed_time(end) * 1000]
-                )
+            t, is_store, num_blocks, copy_start, copy_end = item
+            if copy_end.query():
+                gpu_us = copy_start.elapsed_time(copy_end) * 1000
+                copies.append([t, int(is_store), num_blocks, gpu_us])
             elif now - t < _PENDING_GPU_TIMEOUT_S:
                 pending_copies.append(item)
         self._copies.extendleft(reversed(pending_copies))

@@ -374,3 +374,24 @@ def test_sidecar_lines_are_read_once_and_only_when_complete(setup):
         sidecar.write(": 3}\n")
     assert recorder.drain()["sidecar"] == [{"t": 3}]
     assert recorder.drain()["sidecar"] == []
+
+
+def test_drain_reads_finished_copies_and_keeps_pending_ones(setup):
+    recorder, _ = setup
+    clock = FakeClock()
+    torch = fake_torch(clock)
+    done_start, done_end = torch.cuda.Event(), torch.cuda.Event()
+    done_start.record()
+    done_end.record()
+    clock.completed_ms = clock.now_ms
+    late_start, late_end = torch.cuda.Event(), torch.cuda.Event()
+    late_start.record()
+    late_end.record()
+    recorder.on_copy(True, 8, done_start, done_end)
+    recorder.on_copy(False, 2, late_start, late_end)
+
+    drained = recorder.drain()
+    assert [row[1:] for row in drained["copies"]] == [[1, 8, 1000.0]]
+    assert drained["cost_ns"]["drain"] > 0
+    clock.completed_ms = clock.now_ms
+    assert [row[1:] for row in recorder.drain()["copies"]] == [[0, 2, 1000.0]]
