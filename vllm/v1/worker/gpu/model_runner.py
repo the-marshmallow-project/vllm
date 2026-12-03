@@ -438,18 +438,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 if hasattr(self.model, "get_language_model")
                 else self.model
             )
-            if (
-                hasattr(language_model, "compute_allowed_argmax")
-                and language_model.lm_head.tp_size == 1
-                and language_model.lm_head.weight.dtype
-                in (torch.bfloat16, torch.float16)
-                and language_model.logits_processor.head_dtype is None
-                and language_model.logits_processor.scale == 1.0
-                and not self.model_config.enable_trace_replay
-                and self.lora_config is None
-                and self.vllm_config.watermark_config is None
-            ):
-                self.allowed_rows_model = language_model
+            self.allowed_rows_model = self._allowed_rows_model(language_model)
+            if self.allowed_rows_model is not None:
                 self.suppressed_output_ids = frozenset(
                     getattr(self.model, "_suppress_token_ids", None) or ()
                 )
@@ -1747,6 +1737,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return block_tables, slot_mappings
 
+    def _allowed_rows_model(self, language_model: nn.Module) -> nn.Module | None:
+        """The language model if small greedy allowed-token-id batches can
+        compute only those lm_head rows, else None."""
+        if not hasattr(language_model, "compute_allowed_argmax"):
+            return None
+        logits_processor = getattr(language_model, "logits_processor", None)
+        if logits_processor is None:
+            return None
+        lm_head_dtype = language_model.lm_head.weight.dtype
+        if (
+            language_model.lm_head.tp_size != 1
+            or lm_head_dtype not in (torch.bfloat16, torch.float16)
+            or logits_processor.head_dtype not in (None, lm_head_dtype)
+            or logits_processor.scale != 1.0
+            or self.model_config.enable_trace_replay
+            or self.lora_config is not None
+            or self.vllm_config.watermark_config is not None
+        ):
+            return None
+        return language_model
+
     def _top_k_first_soft_cap(self, language_model: nn.Module) -> float | None:
         """The model's final soft-cap if verification can take the logits
         before it, else None."""
@@ -1762,7 +1773,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Suppressed tokens are masked after the soft-cap.
             or getattr(self.model, "_suppress_token_ids", None)
             or language_model.lm_head.tp_size != 1
-            or logits_processor.head_dtype is not None
+            or logits_processor.head_dtype
+            not in (None, language_model.lm_head.weight.dtype)
             or logits_processor.scale != 1.0
             or self.lora_config is not None
             or not soft_cap_preserves_order(
