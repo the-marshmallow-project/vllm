@@ -1696,7 +1696,9 @@ class Gemma4ForCausalLM(
         row_ids: torch.Tensor,
         row_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = F.linear(hidden_states, self.lm_head.weight.index_select(0, row_ids))
+        logits = F.linear(
+            hidden_states, self.lm_head.weight.index_select(0, row_ids)
+        )
         soft_cap = self.logits_processor.soft_cap
         if soft_cap is not None:
             logits = logits / soft_cap

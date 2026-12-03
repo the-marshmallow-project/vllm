@@ -247,6 +247,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # The model's final soft-cap, when speculative verification can take the
         # logits before it (RejectionSampler.verify_top_k_first).
         self.top_k_first_soft_cap: float | None = None
+        # How the last sample() sampled, for the flight recorder.
+        self.sample_path = ""
         self.suppressed_output_ids: frozenset[int] = frozenset()
         self.max_model_len = self.model_config.max_model_len
         self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
@@ -451,20 +453,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.suppressed_output_ids = frozenset(
                     getattr(self.model, "_suppress_token_ids", None) or ()
                 )
-            if (
-                hasattr(self.model, "compute_logits_before_soft_cap")
-                and language_model.logits_processor.soft_cap is not None
-                and language_model.lm_head.tp_size == 1
-                and language_model.logits_processor.head_dtype is None
-                and language_model.logits_processor.scale == 1.0
-                and self.lora_config is None
-                and soft_cap_preserves_order(
-                    self.model_config.dtype,
-                    self.device,
-                    language_model.logits_processor.soft_cap,
-                )
-            ):
-                self.top_k_first_soft_cap = language_model.logits_processor.soft_cap
+            self.top_k_first_soft_cap = self._top_k_first_soft_cap(language_model)
             if self.lora_config:
                 self.model = self.load_lora_model(
                     self.model, self.vllm_config, self.device
@@ -1758,6 +1747,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return block_tables, slot_mappings
 
+    def _top_k_first_soft_cap(self, language_model: nn.Module) -> float | None:
+        """The model's final soft-cap if verification can take the logits
+        before it, else None."""
+        logits_processor = getattr(language_model, "logits_processor", None)
+        if logits_processor is None:
+            return None
+        soft_cap = logits_processor.soft_cap
+        if (
+            soft_cap is None
+            or not hasattr(self.model, "compute_logits_before_soft_cap")
+            # Suppressed tokens are masked after the soft-cap.
+            or getattr(self.model, "_suppress_token_ids", None)
+            or language_model.lm_head.tp_size != 1
+            or logits_processor.head_dtype is not None
+            or logits_processor.scale != 1.0
+            or self.lora_config is not None
+            or not soft_cap_preserves_order(
+                language_model.lm_head.weight.dtype, self.device, soft_cap
+            )
+        ):
+            return None
+        return soft_cap
+
     def _sample_allowed_rows(
         self, hidden_states: torch.Tensor, input_batch: InputBatch
     ) -> SamplerOutput | None:
@@ -1828,6 +1840,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ):
             allowed_output = self._sample_allowed_rows(hidden_states, input_batch)
             if allowed_output is not None:
+                self.sample_path = "allowed_rows"
                 return (
                     allowed_output,
                     allowed_output.num_sampled,
@@ -1882,16 +1895,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if input_batch.num_reqs == 0:
             # This rank owns no requests this step. It contributes an
             # all-padding block to the gather below.
+            self.sample_path = ""
             sampler_output = None
         elif verify_top_k_first:
             assert self.rejection_sampler is not None
+            self.sample_path = "top_k_first"
             sampler_output = self.rejection_sampler.verify_top_k_first(
                 logits, input_batch
             )
         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
+            self.sample_path = "sampler"
             sampler_output = self.sampler(logits, input_batch)
         else:
+            self.sample_path = "rejection"
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
@@ -2420,6 +2437,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch, hidden_states, self.req_states.prefill_only
         )
         sampled_output = None
+        self.sample_path = ""
         if sampling_batch is not None:
             sampled_output, _, _ = self.sample(
                 sampling_hidden_states, sampling_batch, grammar_output
@@ -2528,7 +2546,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         if self.flight is not None:
-            self.flight.gpu_sample_end()
+            self.flight.gpu_sample_end(self.sample_path)
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
