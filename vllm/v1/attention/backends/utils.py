@@ -770,16 +770,36 @@ def make_kv_sharing_fast_prefill_common_attn_metadata(
     if (
         common_attn_metadata.logits_indices_padded is None
         or common_attn_metadata.num_logits_indices is None
+        # No row read: the model skips the layer, which never reads this.
+        or common_attn_metadata.num_logits_indices == 0
     ):
         # Fast prefill not armed for this step (e.g. cudagraph capture, or a
         # pure-decode step): run the KV-sharing layers on the full batch.
         return common_attn_metadata
 
-    logits_indices_padded = common_attn_metadata.logits_indices_padded
+    num_reqs = common_attn_metadata.num_reqs
     num_logits_indices = common_attn_metadata.num_logits_indices
+    decode_max_query_len = common_attn_metadata.max_logits_per_req
+    assert decode_max_query_len is not None
+    if common_attn_metadata.logits_query_start_loc is not None:
+        assert common_attn_metadata.logits_query_start_loc_cpu is not None
+        return CommonAttentionMetadata(
+            query_start_loc=common_attn_metadata.logits_query_start_loc,
+            query_start_loc_cpu=common_attn_metadata.logits_query_start_loc_cpu,
+            seq_lens=common_attn_metadata.seq_lens,
+            num_reqs=num_reqs,
+            num_actual_tokens=num_logits_indices,
+            max_query_len=decode_max_query_len,
+            max_seq_len=common_attn_metadata.max_seq_len,
+            block_table_tensor=common_attn_metadata.block_table_tensor,
+            slot_mapping=common_attn_metadata.slot_mapping,
+            causal=True,
+            seq_lens_cpu_upper_bound=common_attn_metadata.seq_lens_cpu_upper_bound,
+        )
+
+    logits_indices_padded = common_attn_metadata.logits_indices_padded
     # Get rid of CUDAGraph padding, if any
     logits_indices = logits_indices_padded[:num_logits_indices]
-    num_reqs = common_attn_metadata.num_reqs
     query_start_loc = common_attn_metadata.query_start_loc
     # Example inputs
     # num_reqs: 3
@@ -816,10 +836,6 @@ def make_kv_sharing_fast_prefill_common_attn_metadata(
     # `num_decode_tokens` is a histogram over `logits_indices`, so its total is
     # just how many there were -- already known as a Python int.
     total_num_decode_tokens = num_logits_indices
-
-    # Largest per-request logits count.
-    decode_max_query_len = common_attn_metadata.max_logits_per_req
-    assert decode_max_query_len is not None
 
     if decode_max_query_len == 1 and total_num_decode_tokens == num_reqs:
         # One logit per request: the offsets are [0, 1, ..., num_reqs].

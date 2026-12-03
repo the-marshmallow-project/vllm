@@ -1839,6 +1839,19 @@ class Worker(WorkerBase):
             rejection_sampler.top_k_first_enabled = enabled
         return self.get_top_k_first()
 
+    def set_last_layer_skip(self, enabled: bool) -> bool | None:
+        """Switch running the last layer on the rows a step reads only
+        (VLLM_GEMMA4_LAST_LAYER_SKIP); None when the runner does not arm it."""
+        if not envs.VLLM_SERVER_DEV_MODE:
+            raise RuntimeError("set_last_layer_skip requires VLLM_SERVER_DEV_MODE=1")
+        if not isinstance(enabled, bool):
+            raise ValueError(f"enabled must be a bool, got {type(enabled).__name__}")
+        helper = getattr(self.model_runner, "last_layer_skip", None)
+        if helper is None:
+            return None
+        helper.enabled = enabled
+        return enabled
+
     def flight_profile_python(
         self, seconds: float, rate: int = 50
     ) -> dict[str, Any] | None:
