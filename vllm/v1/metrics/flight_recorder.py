@@ -353,16 +353,19 @@ class FlightRecorder:
 
     def _time_gc(self, on: bool) -> None:
         """Add or remove the `gc.callbacks` entry that times collections."""
+        self._gc_start_ns = 0
         registered = self._on_gc in gc.callbacks
-        if on and not registered:
-            gc.callbacks.append(self._on_gc)
-        elif not on and registered:
+        if on:
+            self._gc_ns_seen = self._gc_ns
+            if not registered:
+                gc.callbacks.append(self._on_gc)
+        elif registered:
             gc.callbacks.remove(self._on_gc)
 
     def _on_gc(self, phase: str, info: dict[str, int]) -> None:
         if phase == "start":
             self._gc_start_ns = perf_counter_ns()
-        elif self._gc_start_ns:
+        elif phase == "stop" and self._gc_start_ns:
             self._gc_ns += perf_counter_ns() - self._gc_start_ns
             self._gc_start_ns = 0
 

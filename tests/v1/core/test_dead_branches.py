@@ -145,7 +145,8 @@ def test_switching_off_forgets_every_family(branches, monkeypatch):
     tracker.on_request_finished(request("s", 1, 2, 3), [[block("f0"), block("f1")], []])
     tracker.on_request_finished(request("t", 4, 5), [[block("g0")], []])
     monkeypatch.setattr(dead_branches, "ENABLED", False)
-    assert tracker.on_new_request(request("u", 7)) == 0
+    # Even a sessionless request clears the remembered families.
+    assert tracker.on_new_request(request(None, 7)) == 0
     assert not tracker._finished
     # Back on, the old prompts are gone: nothing to drop.
     monkeypatch.setattr(dead_branches, "ENABLED", True)
@@ -202,6 +203,7 @@ def test_block_pool_skips_ids_that_are_not_its_cached_blocks():
         (-1, hashes[0]),  # would wrap around to the last block
         (6, hashes[0]),  # past the pool
         (blocks[0].block_id, other),  # reused for another prefix since
+        (pool.blocks[4].block_id, None),  # uncached free block
     ]
     assert pool.drop_cached_blocks(entries) == 0
     assert [b.block_hash for b in blocks] == hashes

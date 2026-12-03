@@ -817,7 +817,7 @@ class BlockPool:
         num_blocks = len(pool_blocks)
         dropped = []
         for block_id, block_hash in blocks:
-            if not 0 <= block_id < num_blocks:
+            if block_hash is None or not 0 <= block_id < num_blocks:
                 continue
             block = pool_blocks[block_id]
             if (
