@@ -273,6 +273,13 @@ pub(super) fn prepare_chat_request(
         chat_request,
     })
 }
+/// Resolve `add_generation_prompt` and `continue_final_message` into a
+/// [`GenerationPromptMode`].
+///
+/// Unlike Python vLLM (which echoes the final message's role on responses when
+/// `add_generation_prompt = false`), `vllm-rs` intentionally keeps
+/// `role: "assistant"` on chat completion responses (including zero-token
+/// prefills) for OpenAI SDK compatibility.
 pub(crate) fn normalize_generation_prompt_mode(
     add_generation_prompt: Option<bool>,
     continue_final_message: bool,

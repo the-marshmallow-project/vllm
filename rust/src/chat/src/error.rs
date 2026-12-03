@@ -17,6 +17,8 @@ pub enum Error {
         "cannot continue the final message when the last message is not from the assistant or the user"
     )]
     ContinueFinalAssistantWithoutFinalAssistant,
+    #[error("{0}")]
+    UnsupportedContinueFinalMessage(String),
     #[error("chat template is required but none was configured")]
     MissingChatTemplate,
     #[error("chat template error: {0}")]
@@ -124,6 +126,7 @@ impl Error {
     pub fn is_request_validation_error(&self) -> bool {
         match self {
             Self::ChatTemplateThrown { .. }
+            | Self::UnsupportedContinueFinalMessage(_)
             | Self::InvalidReasoningEffort(_)
             | Self::InvalidReasoningControl { .. }
             | Self::DuplicateToolName { .. }
@@ -149,6 +152,7 @@ impl Error {
     pub fn param(&self) -> Option<&'static str> {
         match self {
             Self::Text(error) => error.param(),
+            Self::UnsupportedContinueFinalMessage(_) => Some("continue_final_message"),
             Self::UnsupportedRequestChatTemplate => Some("chat_template"),
             _ => None,
         }
