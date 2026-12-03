@@ -13,7 +13,9 @@ type BoxedError = Box<dyn std::error::Error + Send + Sync>;
 pub enum Error {
     #[error("chat request must contain at least one message")]
     EmptyMessages,
-    #[error("cannot continue the final message when the last message is not from the assistant")]
+    #[error(
+        "cannot continue the final message when the last message is not from the assistant or the user"
+    )]
     ContinueFinalAssistantWithoutFinalAssistant,
     #[error("chat template is required but none was configured")]
     MissingChatTemplate,

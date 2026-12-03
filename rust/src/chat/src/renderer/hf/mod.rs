@@ -723,6 +723,8 @@ mod tests {
     const QWEN3_0_6B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen3.jinja");
     const QWEN3_5_0_8B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen35.jinja");
     const STEP5_VL_TEMPLATE: &str = include_str!("../../../tests/templates/step5_vl.jinja");
+    const GEMMA4_TEMPLATE: &str =
+        include_str!("../../../../../../examples/tool_chat_template_gemma4.jinja");
 
     fn sample_request(messages: Vec<ChatMessage>) -> ChatRequest {
         let tool_context = ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap();
@@ -1166,6 +1168,48 @@ mod tests {
         // placeholder and the end marker) is truncated away, matching
         // transformers.
         assert_eq!(rendered, Prompt::Text("Sure,".to_string()));
+    }
+
+    #[test]
+    fn continue_final_message_leaves_a_gemma4_user_turn_open() {
+        let conversation = |last_user: &str| {
+            sample_request(vec![
+                ChatMessage::text(ChatRole::System, "You tell stories."),
+                ChatMessage::text(ChatRole::User, "Once upon a time"),
+                ChatMessage::text(ChatRole::Assistant, "there was a dragon."),
+                ChatMessage::text(ChatRole::User, last_user),
+            ])
+        };
+        let mut request = conversation("What did the dragon");
+        request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+        let open = render(Some(GEMMA4_TEMPLATE), &request).unwrap();
+
+        expect![[r#"
+            <|turn>system
+            You tell stories. <turn|>
+            <|turn>user
+            Once upon a time<turn|>
+            <|turn>model
+            <|channel>thought
+            <channel|>there was a dragon.<turn|>
+            <|turn>user
+            What did the dragon"#]]
+        .assert_eq(&open);
+
+        // Without continuation the user turn ends in `<turn|>\n`.
+        request.chat_options.generation_prompt_mode = GenerationPromptMode::NoGenerationPrompt;
+        let closed = render(Some(GEMMA4_TEMPLATE), &request).unwrap();
+        assert_eq!(closed, format!("{open}<turn|>\n"));
+
+        // The open turn is a strict prefix of the next prompt, whether the same
+        // user text gets a generation prompt or the user says more first.
+        for last_user in ["What did the dragon", "What did the dragon eat?"] {
+            let next = render(Some(GEMMA4_TEMPLATE), &conversation(last_user)).unwrap();
+            assert!(
+                next.len() > open.len() && next.starts_with(&open),
+                "{next:?}"
+            );
+        }
     }
 
     #[test]
