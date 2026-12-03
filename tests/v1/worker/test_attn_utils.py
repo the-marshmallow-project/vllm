@@ -538,9 +538,12 @@ def test_last_layer_skip_needs_fewer_rows_than_the_step():
 
 
 def test_last_layer_skip_eager_step_keeps_the_dispatched_count():
-    # Before graphs are captured, dispatch returns the exact count.
-    helper, _ = _last_layer_skip_helper(
-        BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=3, num_reqs=2)
+    # In eager (CUDAGraphMode.NONE), prepare uses the exact row count without
+    # dispatching into the CUDA-graph manager.
+    helper, manager = _last_layer_skip_helper(
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=8, num_reqs=2
+        )
     )
     step = BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.NONE, num_tokens=9, num_reqs=2
@@ -548,6 +551,23 @@ def test_last_layer_skip_eager_step_keeps_the_dispatched_count():
     metadata = _prepare_last_layer_skip(helper, step)
     assert metadata is not None
     assert metadata.logits_indices_padded.tolist() == [5, 10, 11]
+    manager.dispatch.assert_not_called()
+
+
+def test_last_layer_skip_blocks_ubatches_and_lora():
+    helper, _ = _last_layer_skip_helper(
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=4, num_reqs=None
+        )
+    )
+    ubatch = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=16, num_reqs=2, num_ubatches=2
+    )
+    lora = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=16, num_reqs=2, num_active_loras=1
+    )
+    assert _prepare_last_layer_skip(helper, ubatch) is None
+    assert _prepare_last_layer_skip(helper, lora) is None
 
 
 class _FakeSharedHostRegion:

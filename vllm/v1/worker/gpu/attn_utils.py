@@ -190,19 +190,22 @@ class LastLayerSkipHelper:
                 max_logits_per_req=0,
             )
         num_rows = logits_indices.shape[0]
-        desc = self.cudagraph_manager.dispatch(
-            num_reqs=num_reqs,
-            num_tokens=num_rows,
-            uniform_token_count=None,
-            num_active_loras=0,
-        )
-        if (
-            batch_desc.cg_mode == CUDAGraphMode.PIECEWISE
-            and desc.cg_mode != CUDAGraphMode.PIECEWISE
-        ):
-            # The tail has no piecewise graph for these rows.
-            return None
-        num_padded = min(desc.num_tokens, self.max_num_tokens)
+        if batch_desc.cg_mode == CUDAGraphMode.NONE:
+            num_padded = num_rows
+        else:
+            desc = self.cudagraph_manager.dispatch(
+                num_reqs=num_reqs,
+                num_tokens=num_rows,
+                uniform_token_count=None,
+                num_active_loras=0,
+            )
+            if (
+                batch_desc.cg_mode == CUDAGraphMode.PIECEWISE
+                and desc.cg_mode != CUDAGraphMode.PIECEWISE
+            ):
+                # The tail has no piecewise graph for these rows.
+                return None
+            num_padded = min(desc.num_tokens, self.max_num_tokens)
         if num_padded >= batch_desc.num_tokens:
             return None
         rows = self.rows_buf[:num_padded]

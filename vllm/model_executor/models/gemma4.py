@@ -1245,16 +1245,33 @@ def uses_last_layer_skip(vllm_config: VllmConfig) -> bool:
     """Whether Gemma4Model compiles its last layer apart so the layer can run
     on fewer rows than the step (VLLM_GEMMA4_LAST_LAYER_SKIP).
 
-    Covered: the dense text model on one GPU without KV-sharing layers or
-    per-layer inputs.
+    Covered: the dense text model on one GPU without KV-sharing layers,
+    per-layer inputs, or runner/connector features that need every row or
+    layerwise KV hooks on the last layer.
     """
     if not envs.VLLM_GEMMA4_LAST_LAYER_SKIP:
         return False
+    from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+
     config = _get_text_config(vllm_config.model_config.hf_config)
     parallel = vllm_config.parallel_config
+    kv_transfer = vllm_config.kv_transfer_config
+    spec_config = vllm_config.speculative_config
     supported = (
         not vllm_config.cache_config.kv_sharing_fast_prefill
         and not vllm_config.model_config.is_diffusion
+        and vllm_config.model_config.runner_type != "pooling"
+        and vllm_config.lora_config is None
+        and not vllm_config.aux_output_config.enabled
+        and not (spec_config is not None and spec_config.uses_aux_hidden_states)
+        and not is_breakable_cudagraph_enabled(vllm_config.compilation_config)
+        # SimpleCPUOffloadConnector transfers at step boundaries
+        # (start_load_kv / wait_for_save); layerwise connectors hook
+        # unified_attention_with_output, which R=0 steps skip on layer 59.
+        and (
+            kv_transfer is None
+            or kv_transfer.kv_connector == "SimpleCPUOffloadConnector"
+        )
         and getattr(config, "num_kv_shared_layers", 0) == 0
         and not getattr(config, "hidden_size_per_layer_input", 0)
         and getattr(config, "num_experts", None) is None
@@ -1272,8 +1289,9 @@ def uses_last_layer_skip(vllm_config: VllmConfig) -> bool:
     if not supported:
         logger.warning_once(
             "VLLM_GEMMA4_LAST_LAYER_SKIP covers dense Gemma 4 text models on one "
-            "GPU without KV-sharing layers or per-layer inputs; running the whole "
-            "last layer."
+            "GPU without KV-sharing layers, per-layer inputs, LoRA, pooling, aux "
+            "hidden states/outputs, breakable CUDA graphs, or layerwise KV "
+            "connectors; running the whole last layer."
         )
     return supported
 
@@ -1978,9 +1996,7 @@ class Gemma4ForCausalLM(
         row_ids: torch.Tensor,
         row_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = F.linear(
-            hidden_states, self.lm_head.weight.index_select(0, row_ids)
-        )
+        logits = F.linear(hidden_states, self.lm_head.weight.index_select(0, row_ids))
         soft_cap = self.logits_processor.soft_cap
         if soft_cap is not None:
             logits = logits / soft_cap

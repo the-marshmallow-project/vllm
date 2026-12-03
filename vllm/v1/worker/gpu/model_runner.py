@@ -2404,7 +2404,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         if self.flight is not None:
-            self.flight.gpu_forward_end()
+            self.flight.gpu_forward_end(
+                last_layer_rows=(
+                    input_batch.fast_prefill.num_logits_indices
+                    if self.last_layer_skip is not None
+                    and input_batch.fast_prefill is not None
+                    else None
+                )
+            )
         self.kv_connector.finish_forward()
 
         if self.is_last_pp_rank:

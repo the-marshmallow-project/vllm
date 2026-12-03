@@ -1093,6 +1093,8 @@ def create_fast_prefill_custom_backend(
 ) -> type[AttentionBackend]:
     underlying_builder = underlying_attn_backend.get_builder_cls()
 
+    wrapper_cls_cache: dict[type, type] = {}
+
     class FastPrefillAttentionBuilder(underlying_builder):  # type: ignore
         def build(
             self,
@@ -1107,24 +1109,34 @@ def create_fast_prefill_custom_backend(
                 common_prefix_len, new_common_attn_metadata, fast_build
             )
 
-            class KVSharingFastPrefillAttentionMetadata(
-                metadata.__class__,  #  type: ignore
-                KVSharingFastPrefillMetadata,
-            ):
-                def __init__(self, metadata, common_attn_metadata):
-                    # Shallow copy all fields in metadata cls
-                    for _field in fields(metadata.__class__):
-                        setattr(self, _field.name, getattr(metadata, _field.name))
+            base_cls = metadata.__class__
+            wrapper_cls = wrapper_cls_cache.get(base_cls)
+            if wrapper_cls is None:
+                field_names = tuple(f.name for f in fields(base_cls))
 
-                    self.logits_indices_padded = (
-                        common_attn_metadata.logits_indices_padded
-                    )
-                    self.num_logits_indices = common_attn_metadata.num_logits_indices
-                    self._attention_backend_variant = getattr(
-                        metadata, "_attention_backend_variant", 0
-                    )
+                class KVSharingFastPrefillAttentionMetadata(
+                    base_cls,  # type: ignore
+                    KVSharingFastPrefillMetadata,
+                ):
+                    def __init__(self, metadata, common_attn_metadata):
+                        # Shallow copy all fields in metadata cls
+                        for name in field_names:
+                            setattr(self, name, getattr(metadata, name))
 
-            return KVSharingFastPrefillAttentionMetadata(metadata, common_attn_metadata)
+                        self.logits_indices_padded = (
+                            common_attn_metadata.logits_indices_padded
+                        )
+                        self.num_logits_indices = (
+                            common_attn_metadata.num_logits_indices
+                        )
+                        self._attention_backend_variant = getattr(
+                            metadata, "_attention_backend_variant", 0
+                        )
+
+                wrapper_cls = KVSharingFastPrefillAttentionMetadata
+                wrapper_cls_cache[base_cls] = wrapper_cls
+
+            return wrapper_cls(metadata, common_attn_metadata)
 
     attn_backend = subclass_attention_backend(
         name_prefix=prefix,

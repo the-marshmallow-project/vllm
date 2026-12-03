@@ -28,8 +28,9 @@ from pathlib import Path
 import pytest
 import torch
 
-if not torch.cuda.is_available():
-    pytest.skip("CUDA required", allow_module_level=True)
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"
+)
 
 VOCAB = 1024
 ROPE = {
@@ -212,6 +213,18 @@ def _instrument(worker, records: dict, forced_drafts: list | None) -> None:
         return tokens, logits
 
     model.compute_allowed_argmax = recording_allowed_argmax
+
+    if hasattr(model, "compute_logits_before_soft_cap"):
+        compute_before_soft_cap = model.compute_logits_before_soft_cap
+
+        def recording_before_soft_cap(hidden_states):
+            logits = compute_before_soft_cap(hidden_states)
+            records["logits"].append(
+                (hidden_states.float().cpu(), logits.float().cpu())
+            )
+            return logits
+
+        model.compute_logits_before_soft_cap = recording_before_soft_cap
 
     speculator = runner.speculator
     assert speculator.q_only_draft and speculator.skip_prefill_draft
@@ -402,7 +415,13 @@ def _run(mode: str, eager: bool, root: Path, forced_drafts: list | None) -> dict
     engine.collective_rpc(_randomize)
     engine.collective_rpc(_instrument, args=(records, forced_drafts))
     if mode == "unarmed":
-        assert engine.collective_rpc("set_last_layer_skip", args=(False,)) == [False]
+        assert engine.collective_rpc("set_last_layer_skip", args=(False,)) == [
+            {
+                "enabled": False,
+                "supported": True,
+                "applies_from_recorder_step": None,
+            }
+        ]
     outputs, digests = _serve(engine)
     served = {
         key: list(records[key]) for key in ("steps", "logits", "drafter", "drafts")
@@ -410,7 +429,13 @@ def _run(mode: str, eager: bool, root: Path, forced_drafts: list | None) -> dict
 
     if mode == "on":
         # Switched off at runtime, a prefill runs the whole layer.
-        assert engine.collective_rpc("set_last_layer_skip", args=(False,)) == [False]
+        assert engine.collective_rpc("set_last_layer_skip", args=(False,)) == [
+            {
+                "enabled": False,
+                "supported": True,
+                "applies_from_recorder_step": None,
+            }
+        ]
         engine.add_request(
             "off",
             {"prompt_token_ids": _prompt(40, 200)},
@@ -496,9 +521,7 @@ def compare(off: dict, on: dict) -> dict:
     hidden_diff = logits_diff = 0.0
     argmax_mismatches = 0
     per_call = []
-    for (h_off, l_off), (h_on, l_on) in zip(off["logits"], on["logits"]):
-        if h_off.shape != h_on.shape or l_off.shape != l_on.shape:
-            continue
+    for (h_off, l_off), (h_on, l_on) in zip(off["logits"], on["logits"], strict=True):
         hidden_diff = max(hidden_diff, (h_off - h_on).abs().max().item())
         diff = (l_off - l_on).abs().max().item()
         per_call.append((tuple(l_off.shape), round(diff, 4)))
@@ -535,6 +558,7 @@ def compare(off: dict, on: dict) -> dict:
     return report
 
 
+@requires_cuda
 @pytest.mark.parametrize("eager", [True, False], ids=["eager", "compiled"])
 def test_last_layer_skip_matches_the_whole_layer(tmp_path, eager):
     base = "off" if eager else "unarmed"
@@ -570,12 +594,142 @@ def test_last_layer_skip_matches_the_whole_layer(tmp_path, eager):
 
 
 def test_last_layer_skip_switch_needs_dev_mode(monkeypatch):
+    from types import SimpleNamespace
+
     import vllm.envs as envs
     from vllm.v1.worker.gpu_worker import Worker
 
     monkeypatch.setattr(envs, "VLLM_SERVER_DEV_MODE", False, raising=False)
     with pytest.raises(RuntimeError, match="VLLM_SERVER_DEV_MODE"):
+        Worker.get_last_layer_skip(None)
+    with pytest.raises(RuntimeError, match="VLLM_SERVER_DEV_MODE"):
         Worker.set_last_layer_skip(None, False)
+
+    monkeypatch.setattr(envs, "VLLM_SERVER_DEV_MODE", True, raising=False)
+    helper = SimpleNamespace(enabled=True)
+    worker = object.__new__(Worker)
+    worker.model_runner = SimpleNamespace(last_layer_skip=helper)
+    assert worker.get_last_layer_skip() == {
+        "enabled": True,
+        "supported": True,
+        "applies_from_recorder_step": None,
+    }
+    assert worker.set_last_layer_skip(False) == {
+        "enabled": False,
+        "supported": True,
+        "applies_from_recorder_step": None,
+    }
+    assert helper.enabled is False
+    with pytest.raises(ValueError, match="bool"):
+        worker.set_last_layer_skip(1)  # type: ignore[arg-type]
+
+    unsupported = object.__new__(Worker)
+    unsupported.model_runner = SimpleNamespace(last_layer_skip=None)
+    assert unsupported.set_last_layer_skip(True) == {
+        "enabled": False,
+        "supported": False,
+        "applies_from_recorder_step": None,
+    }
+
+
+def test_uses_last_layer_skip_blocks_unsupported_configs(monkeypatch):
+    from types import SimpleNamespace
+
+    import vllm.envs as envs
+    from vllm.model_executor.models.gemma4 import uses_last_layer_skip
+
+    monkeypatch.setattr(envs, "VLLM_GEMMA4_LAST_LAYER_SKIP", True, raising=False)
+
+    def make_cfg(**overrides):
+        cfg = SimpleNamespace(
+            cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    num_kv_shared_layers=0,
+                    hidden_size_per_layer_input=0,
+                    num_experts=None,
+                ),
+                is_diffusion=False,
+                runner_type="generate",
+            ),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                data_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+            ),
+            lora_config=None,
+            aux_output_config=SimpleNamespace(enabled=False),
+            speculative_config=None,
+            compilation_config=SimpleNamespace(
+                use_breakable_cudagraph=False,
+                cudagraph_mode=None,
+                splitting_ops=[],
+                custom_ops=[],
+            ),
+            kv_transfer_config=None,
+        )
+        for k, v in overrides.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    assert uses_last_layer_skip(make_cfg()) is True
+    assert (
+        uses_last_layer_skip(
+            make_cfg(compilation_config=SimpleNamespace(use_breakable_cudagraph=True))
+        )
+        is False
+    )
+    # Production CPU KV tier (step-level connector) is allowed.
+    assert (
+        uses_last_layer_skip(
+            make_cfg(
+                kv_transfer_config=SimpleNamespace(
+                    kv_connector="SimpleCPUOffloadConnector"
+                )
+            )
+        )
+        is True
+    )
+    # Layerwise KV connectors, EAGLE3 aux hidden states, LoRA, aux outputs,
+    # and pooling are blocked before model split-compilation.
+    assert (
+        uses_last_layer_skip(
+            make_cfg(
+                kv_transfer_config=SimpleNamespace(kv_connector="LMCacheConnectorV1")
+            )
+        )
+        is False
+    )
+    assert (
+        uses_last_layer_skip(
+            make_cfg(speculative_config=SimpleNamespace(uses_aux_hidden_states=True))
+        )
+        is False
+    )
+    assert uses_last_layer_skip(make_cfg(lora_config=object())) is False
+    assert (
+        uses_last_layer_skip(make_cfg(aux_output_config=SimpleNamespace(enabled=True)))
+        is False
+    )
+    pooling_cfg = make_cfg()
+    pooling_cfg.model_config.runner_type = "pooling"
+    assert uses_last_layer_skip(pooling_cfg) is False
+
+
+def test_prompt_logprobs_worker_reads_prompt_rows():
+    import numpy as np
+
+    from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
+
+    worker = object.__new__(PromptLogprobsWorker)
+    worker.uses_prompt_logprobs = np.array([False, True, False], dtype=bool)
+    worker.token_id_scores = {"req-score": object()}
+
+    assert worker.reads_prompt_rows(["req-a", "req-b"], np.array([0, 2])) is False
+    assert worker.reads_prompt_rows(["req-a", "req-b"], np.array([0, 1])) is True
+    assert worker.reads_prompt_rows(["req-a", "req-score"], np.array([0, 2])) is True
 
 
 if __name__ == "__main__":
