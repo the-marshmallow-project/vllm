@@ -171,7 +171,7 @@ from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_proce
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
-from vllm.v1.worker.gpu.sample.top_k_first import soft_cap_preserves_order
+from vllm.v1.worker.gpu.sample.top_k_first import MAX_TOP_K, soft_cap_preserves_order
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
@@ -1756,6 +1756,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         soft_cap = logits_processor.soft_cap
         if (
             soft_cap is None
+            or self.use_pp
+            or self.vocab_size < MAX_TOP_K
             or not hasattr(self.model, "compute_logits_before_soft_cap")
             # Suppressed tokens are masked after the soft-cap.
             or getattr(self.model, "_suppress_token_ids", None)

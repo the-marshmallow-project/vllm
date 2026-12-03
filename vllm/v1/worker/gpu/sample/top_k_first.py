@@ -16,6 +16,7 @@ one the full-vocabulary path computes.
 """
 
 import functools
+import math
 
 import torch
 
@@ -35,6 +36,8 @@ def _soft_cap_tables(
     """For each bit pattern of a 16-bit float dtype, its soft-capped value and
     the least value capped to the same value (fp32, NaN for NaN). None if the
     capped values ever decrease."""
+    if not math.isfinite(soft_cap) or soft_cap <= 0.0:
+        return None
     with gpu_sync_allowed():
         bits = torch.arange(2**16, dtype=torch.int32, device=device)
         values = torch.where(bits >= 2**15, bits - 2**16, bits).to(torch.int16)
@@ -43,7 +46,9 @@ def _soft_cap_tables(
         is_nan = values.isnan()
         sorted_values, order = values[~is_nan].float().sort()
         sorted_capped = capped[~is_nan][order]
-        if bool((sorted_capped[1:] < sorted_capped[:-1]).any()):
+        if bool(sorted_capped.isnan().any()) or bool(
+            (sorted_capped[1:] < sorted_capped[:-1]).any()
+        ):
             return None
         lo_index = torch.searchsorted(sorted_capped, capped.nan_to_num())
         lo = sorted_values[lo_index.clamp(max=sorted_values.numel() - 1)]

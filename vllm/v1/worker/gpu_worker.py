@@ -1832,6 +1832,8 @@ class Worker(WorkerBase):
         """Switch `RejectionSampler.verify_top_k_first`, in dev mode only."""
         if not envs.VLLM_SERVER_DEV_MODE:
             raise RuntimeError("set_top_k_first requires VLLM_SERVER_DEV_MODE=1")
+        if not isinstance(enabled, bool):
+            raise ValueError(f"enabled must be a bool, got {type(enabled).__name__}")
         rejection_sampler = getattr(self.model_runner, "rejection_sampler", None)
         if rejection_sampler is not None:
             rejection_sampler.top_k_first_enabled = enabled

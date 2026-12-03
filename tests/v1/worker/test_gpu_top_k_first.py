@@ -299,14 +299,21 @@ def test_top_k_first_soft_cap_gate():
         RUNNER_PATH,
         "GPUModelRunner",
         "_top_k_first_soft_cap",
-        {"soft_cap_preserves_order": soft_cap_preserves_order},
+        {
+            "MAX_TOP_K": MAX_TOP_K,
+            "soft_cap_preserves_order": soft_cap_preserves_order,
+        },
     )
 
-    def runner(model_attrs=None, lora_config=None):
+    def runner(model_attrs=None, lora_config=None, use_pp=False, vocab_size=MAX_TOP_K):
         model = SimpleNamespace(compute_logits_before_soft_cap=None)
         model.__dict__.update(model_attrs or {})
         return SimpleNamespace(
-            model=model, lora_config=lora_config, device=torch.device("cpu")
+            model=model,
+            lora_config=lora_config,
+            use_pp=use_pp,
+            vocab_size=vocab_size,
+            device=torch.device("cpu"),
         )
 
     def language_model(dtype=torch.bfloat16, soft_cap=SOFT_CAP, **processor):
@@ -319,13 +326,22 @@ def test_top_k_first_soft_cap_gate():
 
     assert gate(runner(), language_model()) == SOFT_CAP
     assert gate(runner(), language_model(soft_cap=None)) is None
+    assert gate(runner(), language_model(soft_cap=0.0)) is None
+    assert gate(runner(use_pp=True), language_model()) is None
+    assert gate(runner(vocab_size=MAX_TOP_K - 1), language_model()) is None
     assert gate(runner(), language_model(dtype=torch.float32)) is None
     assert gate(runner(), language_model(scale=2.0)) is None
     assert gate(runner(), language_model(head_dtype=torch.float32)) is None
     assert gate(runner(lora_config=object()), language_model()) is None
     suppressed = runner({"_suppress_token_ids": [3]})
     assert gate(suppressed, language_model()) is None
-    no_method = SimpleNamespace(model=object(), lora_config=None, device="cpu")
+    no_method = SimpleNamespace(
+        model=object(),
+        lora_config=None,
+        use_pp=False,
+        vocab_size=MAX_TOP_K,
+        device="cpu",
+    )
     assert gate(no_method, language_model()) is None
 
 
@@ -447,6 +463,10 @@ def test_worker_switch(dev_mode: bool):
         "supported": True,
         "applies_from_recorder_step": 41,
     }
+    assert not worker.model_runner.rejection_sampler.top_k_first_enabled
+    for bad in ("false", 1, None):
+        with pytest.raises(ValueError, match="bool"):
+            worker.set_top_k_first(bad)
     assert not worker.model_runner.rejection_sampler.top_k_first_enabled
     worker.model_runner = SimpleNamespace(rejection_sampler=None)
     assert worker.get_top_k_first()["supported"] is False
