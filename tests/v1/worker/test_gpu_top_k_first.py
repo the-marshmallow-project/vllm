@@ -320,11 +320,14 @@ def test_top_k_first_soft_cap_gate():
         return SimpleNamespace(
             lm_head=SimpleNamespace(tp_size=1, weight=torch.zeros(1, dtype=dtype)),
             logits_processor=SimpleNamespace(
-                soft_cap=soft_cap, **({"head_dtype": None, "scale": 1.0} | processor)
+                soft_cap=soft_cap, **({"head_dtype": dtype, "scale": 1.0} | processor)
             ),
         )
 
+    # ModelConfig.head_dtype defaults to the model dtype (bf16/fp16), not None.
     assert gate(runner(), language_model()) == SOFT_CAP
+    assert gate(runner(), language_model(dtype=torch.float16)) == SOFT_CAP
+    assert gate(runner(), language_model(head_dtype=None)) == SOFT_CAP
     assert gate(runner(), language_model(soft_cap=None)) is None
     assert gate(runner(), language_model(soft_cap=0.0)) is None
     assert gate(runner(use_pp=True), language_model()) is None
@@ -332,6 +335,7 @@ def test_top_k_first_soft_cap_gate():
     assert gate(runner(), language_model(dtype=torch.float32)) is None
     assert gate(runner(), language_model(scale=2.0)) is None
     assert gate(runner(), language_model(head_dtype=torch.float32)) is None
+    assert gate(runner(), language_model(head_dtype=torch.float16)) is None
     assert gate(runner(lora_config=object()), language_model()) is None
     suppressed = runner({"_suppress_token_ids": [3]})
     assert gate(suppressed, language_model()) is None
@@ -658,3 +662,212 @@ def test_verify_top_k_first_matches_full_vocab(temperature: float):
     # Placeholders: rejected, one token sampled from the first row.
     assert num_sampled_by_kind[3] == total
     assert num_resampled > 0
+
+
+def _write_tiny_gemma4_config(model_dir: Path) -> None:
+    import json
+
+    vocab = 256
+    cfg = {
+        "architectures": ["Gemma4ForConditionalGeneration"],
+        "model_type": "gemma4",
+        "dtype": "bfloat16",
+        "tie_word_embeddings": True,
+        "bos_token_id": 2,
+        "eos_token_id": [1],
+        "pad_token_id": 0,
+        "boi_token_id": 245,
+        "eoi_token_id": 246,
+        "boa_token_id": 247,
+        "eoa_token_id": 248,
+        "eoa_token_index": 248,
+        "image_token_id": 249,
+        "audio_token_id": 250,
+        "video_token_id": 251,
+        "vision_soft_tokens_per_image": 4,
+        "vision_config": {
+            "model_type": "gemma4_vision",
+            "dtype": "bfloat16",
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "global_head_dim": 64,
+            "patch_size": 16,
+            "pooling_kernel_size": 3,
+            "position_embedding_size": 64,
+            "default_output_length": 4,
+            "hidden_activation": "gelu_pytorch_tanh",
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_theta": 100.0, "rope_type": "default"},
+        },
+        "text_config": {
+            "model_type": "gemma4_text",
+            "dtype": "bfloat16",
+            "vocab_size": vocab,
+            "vocab_size_per_layer_input": vocab,
+            "hidden_size": 256,
+            "hidden_size_per_layer_input": 0,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_global_key_value_heads": 2,
+            "head_dim": 64,
+            "global_head_dim": 128,
+            "attention_bias": False,
+            "attention_dropout": 0.0,
+            "attention_k_eq_v": True,
+            "hidden_activation": "gelu_pytorch_tanh",
+            "final_logit_softcapping": SOFT_CAP,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "sliding_window": 128,
+            "max_position_embeddings": 512,
+            "rms_norm_eps": 1e-6,
+            "tie_word_embeddings": True,
+            "use_cache": True,
+            "use_double_wide_mlp": False,
+            "enable_moe_block": False,
+            "num_kv_shared_layers": 0,
+            "bos_token_id": 2,
+            "eos_token_id": 1,
+            "pad_token_id": 0,
+            "rope_parameters": {
+                "full_attention": {
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 1000000.0,
+                    "rope_type": "proportional",
+                },
+                "sliding_attention": {
+                    "rope_theta": 10000.0,
+                    "rope_type": "default",
+                },
+            },
+        },
+    }
+    (model_dir / "config.json").write_text(json.dumps(cfg))
+
+
+@cuda_only
+def test_gemma4_real_engine_activates_top_k_first_and_allowed_rows(
+    tmp_path: Path, monkeypatch
+):
+    """A real Gemma4 engine with ModelConfig.head_dtype == bfloat16 enables
+    both top_k_first verification and allowed_rows argmax, and switches
+    top_k_first live via set_top_k_first."""
+    import gc
+
+    from vllm import LLM, TokensPrompt
+    from vllm.config.model import ModelConfig
+
+    model_dir = tmp_path / "tiny-gemma4"
+    model_dir.mkdir()
+    _write_tiny_gemma4_config(model_dir)
+
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "1")
+    monkeypatch.setenv("VLLM_FLIGHT_RECORDER", "1")
+    monkeypatch.setenv("VLLM_FLIGHT_RECORDER_DIR", str(tmp_path / "flight"))
+
+    def _drain_sample_paths(engine: LLM) -> list[str]:
+        snap = engine.collective_rpc("drain_flight_recorder")[0]
+        assert snap is not None
+        idx = snap["step_columns"].index("sample_path")
+        return [row[idx] for row in snap["steps"]]
+
+    llm = LLM(
+        model=str(model_dir),
+        load_format="dummy",
+        dtype="bfloat16",
+        language_model_only=True,
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        gpu_memory_utilization=0.3,
+        max_model_len=512,
+        max_num_seqs=4,
+        speculative_config={
+            "method": "ngram",
+            "num_speculative_tokens": 3,
+            "prompt_lookup_min": 1,
+            "prompt_lookup_max": 3,
+        },
+    )
+    try:
+        info = llm.collective_rpc("get_top_k_first")[0]
+        assert info["enabled"] is True
+        assert info["supported"] is True
+
+        head_dtype, allowed_on = llm.collective_rpc(
+            lambda w: (
+                w.model_runner.model.get_language_model().logits_processor.head_dtype,
+                w.model_runner.allowed_rows_model is not None,
+            )
+        )[0]
+        assert head_dtype == torch.bfloat16
+        assert allowed_on is True
+
+        # Every token 0..255 appears followed by 3 tokens, so 1-gram lookup
+        # always proposes 3 drafts after prefill regardless of dummy weights.
+        prompt = TokensPrompt(prompt_token_ids=list(range(256)) + [0, 1, 2, 3])
+        _drain_sample_paths(llm)
+
+        llm.generate(
+            [prompt],
+            SamplingParams(
+                temperature=1.0,
+                top_k=MAX_TOP_K,
+                top_p=0.9,
+                max_tokens=6,
+                ignore_eos=True,
+            ),
+            use_tqdm=False,
+        )
+        paths_on = _drain_sample_paths(llm)
+        assert "top_k_first" in paths_on
+
+        switched = llm.collective_rpc("set_top_k_first", kwargs={"enabled": False})[0]
+        assert switched["enabled"] is False
+        assert switched["supported"] is True
+
+        llm.generate(
+            [prompt],
+            SamplingParams(
+                temperature=1.0,
+                top_k=MAX_TOP_K,
+                top_p=0.9,
+                max_tokens=6,
+                ignore_eos=True,
+            ),
+            use_tqdm=False,
+        )
+        paths_off = _drain_sample_paths(llm)
+        assert "rejection" in paths_off
+        assert "top_k_first" not in paths_off
+
+        # Single-token greedy request with allowed_token_ids hits allowed_rows.
+        allowed = [5, 7, 11]
+        out = llm.generate(
+            [TokensPrompt(prompt_token_ids=[10, 11, 12, 13])],
+            SamplingParams(temperature=0.0, max_tokens=1, allowed_token_ids=allowed),
+            use_tqdm=False,
+        )
+        assert out[0].outputs[0].token_ids[0] in allowed
+        paths_allowed = _drain_sample_paths(llm)
+        assert "allowed_rows" in paths_allowed
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+        del llm
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    # An explicit fp32 head_dtype override must still disable both fast paths.
+    fp32_cfg = ModelConfig(
+        model=str(model_dir),
+        dtype="bfloat16",
+        max_model_len=512,
+        language_model_only=True,
+        hf_overrides={"head_dtype": "float32"},
+    )
+    assert fp32_cfg.head_dtype == torch.float32
