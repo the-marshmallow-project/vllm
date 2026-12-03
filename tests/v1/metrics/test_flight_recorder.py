@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import gc
 from types import SimpleNamespace
 
 import pytest
@@ -181,6 +182,7 @@ def setup(monkeypatch, tmp_path):
     ):
         engine.scheduler.add_request(request)
     yield recorder, engine
+    recorder.set_active(False)
     if recorder._sidecar is not None:
         recorder._sidecar.kill()
         recorder._sidecar.wait()
@@ -452,3 +454,43 @@ def test_drain_reads_finished_copies_and_keeps_pending_ones(setup):
     clock.completed_ms = clock.now_ms
     assert [row[1:] for row in recorder.drain()["copies"]] == [[0, 2, 1000.0]]
     assert len(recorder._copy_free) == 2
+
+
+def test_gc_pauses_are_timed_per_step_while_recording(setup):
+    recorder, engine = setup
+    scheduler = engine.scheduler
+    # Only the collections the test runs.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        outputs = [scheduler_output({"reply": 16}) for _ in range(2)]
+        scheduler.outputs = list(outputs)
+        scheduler.during_schedule = gc.collect
+        scheduler.schedule()
+        scheduler.update_from_output(outputs[0], None)
+        scheduler.during_schedule = None
+        scheduler.schedule()
+        scheduler.update_from_output(outputs[1], None)
+        first, second = recorder.drain()["steps"]
+        assert col(first, "gc_us") > 0
+        assert col(first, "cpu_schedule_us") >= col(first, "gc_us")
+        assert col(second, "gc_us") == 0
+
+        # Paused, the recorder leaves `gc.callbacks`; resumed, it is back once.
+        recorder.set_active(False)
+        assert recorder._on_gc not in gc.callbacks
+        timed = recorder._gc_ns
+        gc.collect()
+        assert recorder._gc_ns == timed
+        recorder.set_active(True)
+        recorder.set_active(True)
+        assert gc.callbacks.count(recorder._on_gc) == 1
+
+        # An error in the recorder's own code also takes it out.
+        scheduler.outputs = [scheduler_output({"reply": 16})]
+        scheduler.get_request_counts = None
+        scheduler.schedule()
+        assert recorder._on_gc not in gc.callbacks
+    finally:
+        if gc_was_enabled:
+            gc.enable()
