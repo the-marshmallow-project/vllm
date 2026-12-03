@@ -885,6 +885,8 @@ _SM100_PINNED_MM_FP4_TACTICS: dict[
 def pinned_mm_fp4_tactic(m: int, n: int, k: int) -> _MmFp4Tactic | None:
     """The pinned cute-dsl `mm_fp4` tactic for `m` rows of an (N, K) NVFP4
     GEMM, or None to keep FlashInfer's choice."""
+    if m <= 0:
+        return None
     ranges = _SM100_PINNED_MM_FP4_TACTICS.get((n, k))
     if ranges is None:
         return None
@@ -986,7 +988,12 @@ if has_flashinfer():
         block_size: int = 16,
         use_nvfp4: bool = True,
     ) -> torch.Tensor:
-        if backend == "cute-dsl" and use_nvfp4 and not use_8x4_sf_layout:
+        if (
+            backend == "cute-dsl"
+            and use_nvfp4
+            and not use_8x4_sf_layout
+            and block_size == 16
+        ):
             # The row count is concrete here, so each CUDA graph captures the
             # tactic of its own size.
             tactic = pinned_mm_fp4_tactic(A.shape[0], B.shape[1], A.shape[1] * 2)

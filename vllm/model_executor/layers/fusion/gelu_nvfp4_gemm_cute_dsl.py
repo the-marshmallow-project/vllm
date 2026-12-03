@@ -1046,24 +1046,27 @@ def _build_kernel_cls():
                         acc_pipeline.consumer_release(acc_consumer_state)
                     acc_consumer_state.advance()
 
-                    sf_tile_off = (m_tile * num_k_tiles + k_tile) * Int64(
-                        512
-                    ) + intra_tile_sf_off
-                    if m_row < real_m:
-                        row_ptr = (
-                            out_fp4_base + Int64(m_row) * d_half + k_tile * Int64(32)
-                        )
-                        st_global_v2_u64(row_ptr, p_arr[0], p_arr[1])
-                        st_global_v2_u64(row_ptr + Int64(16), p_arr[2], p_arr[3])
-                        sf_word = (
-                            sf_arr[0]
-                            | (sf_arr[1] << Uint32(8))
-                            | (sf_arr[2] << Uint32(16))
-                            | (sf_arr[3] << Uint32(24))
-                        )
-                        st_global_u32(out_sf_base + sf_tile_off, sf_word)
-                    elif m_tile < Int64(sf_m):
-                        st_global_u32(out_sf_base + sf_tile_off, Uint32(0))
+                    if k_tile < num_k_tiles:
+                        sf_tile_off = (m_tile * num_k_tiles + k_tile) * Int64(
+                            512
+                        ) + intra_tile_sf_off
+                        if m_row < real_m:
+                            row_ptr = (
+                                out_fp4_base
+                                + Int64(m_row) * d_half
+                                + k_tile * Int64(32)
+                            )
+                            st_global_v2_u64(row_ptr, p_arr[0], p_arr[1])
+                            st_global_v2_u64(row_ptr + Int64(16), p_arr[2], p_arr[3])
+                            sf_word = (
+                                sf_arr[0]
+                                | (sf_arr[1] << Uint32(8))
+                                | (sf_arr[2] << Uint32(16))
+                                | (sf_arr[3] << Uint32(24))
+                            )
+                            st_global_u32(out_sf_base + sf_tile_off, sf_word)
+                        elif m_tile < Int64(sf_m):
+                            st_global_u32(out_sf_base + sf_tile_off, Uint32(0))
 
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
@@ -1262,13 +1265,15 @@ def warmup_gelu_nvfp4_gemm(device_index: int = 0) -> None:
     """Eagerly compile/load all runtime tactics outside CUDA graph capture."""
     if not is_fused_gate_up_gelu_nvfp4_supported():
         return
-    for tiler, cluster, l2 in (
-        ((128, 128), (1, 4), "b_ef"),
+    configs: list[tuple[tuple[int, int], tuple[int, int], str]] = [
         ((128, 128), (1, 1), "b_ef"),
         ((256, 128), (2, 1), "b_ef"),
         ((128, 128), (1, 2), "ab_el"),
         ((256, 128), (2, 1), "ab_el"),
-    ):
+    ]
+    if _UNFUSED_MAX_ROWS < _CLUSTER_1X4_MAX_ROWS:
+        configs.insert(0, ((128, 128), (1, 4), "b_ef"))
+    for tiler, cluster, l2 in configs:
         _get_compiled_gelu_nvfp4_gemm(tiler, cluster, l2, device_index)
 
 
@@ -1281,14 +1286,25 @@ _CLUSTER_1X4_MAX_ROWS = 48
 _CLUSTER_1X2_MAX_ROWS = 384
 
 
-def _default_gelu_nvfp4_config(m: int) -> tuple[tuple[int, int], tuple[int, int]]:
-    """`(mma_tiler_mn, cluster_shape_mn)` for `m` rows."""
+def _default_gelu_nvfp4_l2_policy(m: int) -> str:
+    return "b_ef" if m <= 256 else "ab_el"
+
+
+def _default_gelu_nvfp4_config(
+    m: int, two_d: int | None = None
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """`(mma_tiler_mn, cluster_shape_mn)` for `m` rows (and optional `two_d`)."""
+    num_n_tiles = None if two_d is None else two_d // 128
     if m <= _CLUSTER_1X4_MAX_ROWS:
-        return (128, 128), (1, 4)
+        if num_n_tiles is None or num_n_tiles % 4 == 0:
+            return (128, 128), (1, 4)
+        return (128, 128), (1, 1)
     if m < 256:
         return (128, 128), (1, 1)
     if 256 < m <= _CLUSTER_1X2_MAX_ROWS:
-        return (128, 128), (1, 2)
+        if num_n_tiles is None or num_n_tiles % 2 == 0:
+            return (128, 128), (1, 2)
+        return (256, 128), (2, 1)
     return (256, 128), (2, 1)
 
 
@@ -1312,9 +1328,9 @@ def _launch_gelu_nvfp4_gemm_into(
     assert two_d % 128 == 0 and real_k % 128 == 0
 
     if mma_tiler_mn is None or cluster_shape_mn is None:
-        mma_tiler_mn, cluster_shape_mn = _default_gelu_nvfp4_config(m)
+        mma_tiler_mn, cluster_shape_mn = _default_gelu_nvfp4_config(m, two_d)
 
-    l2_policy = "b_ef" if m <= 256 else "ab_el"
+    l2_policy = _default_gelu_nvfp4_l2_policy(m)
     compiled = _get_compiled_gelu_nvfp4_gemm(
         mma_tiler_mn, cluster_shape_mn, l2_policy, x_fp4.device.index or 0
     )

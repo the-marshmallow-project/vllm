@@ -23,6 +23,8 @@ GATE_UP, DOWN = (43008, 5376), (5376, 21504)
 FUSED_CONFIG_NAMES = {
     "_CLUSTER_1X4_MAX_ROWS",
     "_CLUSTER_1X2_MAX_ROWS",
+    "_UNFUSED_MAX_ROWS",
+    "_default_gelu_nvfp4_l2_policy",
     "_default_gelu_nvfp4_config",
 }
 
@@ -105,6 +107,8 @@ def test_lookup_follows_row_ranges(fi):
 
 def test_gemma4_entries(fi):
     g32 = ((128, 32), (4, 1), True, False, "sm100", None)
+    assert _lookup(fi, 0, GATE_UP) is None
+    assert _lookup(fi, -1, GATE_UP) is None
     assert _lookup(fi, 8, GATE_UP) is None
     assert _lookup(fi, 9, GATE_UP) == _lookup(fi, 32, GATE_UP) == g32
     assert _lookup(fi, 49, GATE_UP) is None  # the fused kernel serves these
@@ -188,6 +192,7 @@ def test_op_body_runs_the_pinned_tactic(fi, monkeypatch, supported):
         (32, GATE_UP, {"backend": "cutlass"}),
         (32, GATE_UP, {"use_nvfp4": False}),
         (32, GATE_UP, {"use_8x4_sf_layout": True}),
+        (32, GATE_UP, {"block_size": 32}),
     ],
 )
 def test_op_body_keeps_flashinfer_otherwise(fi, monkeypatch, m, shape, kwargs):
@@ -246,24 +251,43 @@ def test_fused_default_config_rows():
     assert cfg(256) == ((256, 128), (2, 1))
     assert cfg(257) == cfg(c12) == ((128, 128), (1, 2))
     assert cfg(c12 + 1) == cfg(8192) == ((256, 128), (2, 1))
+    # Avoid idle N-cluster CTAs when two_d // 128 is not divisible by cluster_n.
+    assert cfg(16, two_d=384) == ((128, 128), (1, 1))
+    assert cfg(257, two_d=384) == ((256, 128), (2, 1))
+    # Gemma 4 31B at TP=8: two_d = 5376 = 42 * 128 (divisible by 2, not 4).
+    assert cfg(16, two_d=5376) == ((128, 128), (1, 1))
+    assert cfg(257, two_d=5376) == ((128, 128), (1, 2))
+    # Gemma 4 31B at TP=1: two_d = 43008 = 336 * 128 (divisible by 4 and 2).
+    assert cfg(16, two_d=43008) == ((128, 128), (1, 4))
+    assert cfg(257, two_d=43008) == ((128, 128), (1, 2))
 
 
 def test_fused_warmup_covers_every_default_config():
-    tree = ast.parse(FUSED_MLP.read_text())
-    warmup = next(
-        n
-        for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == "warmup_gelu_nvfp4_gemm"
-    )
-    loop = next(n for n in ast.walk(warmup) if isinstance(n, ast.For))
-    warmed = {tuple(ast.literal_eval(e)) for e in loop.iter.elts}
+    warmed = []
     ns = _compile(
         FUSED_MLP,
-        FUSED_CONFIG_NAMES,
-        {},
+        FUSED_CONFIG_NAMES | {"warmup_gelu_nvfp4_gemm"},
+        {
+            "is_fused_gate_up_gelu_nvfp4_supported": lambda: True,
+            "_get_compiled_gelu_nvfp4_gemm": lambda t, c, l2, dev: warmed.append(
+                (t, c, l2)
+            ),
+        },
     )
-    for m in (1, 32, 33, 255, 256, 257, 512, 513, 4096):
-        tiler, cluster = ns["_default_gelu_nvfp4_config"](m)
-        # the launcher's L2 policy
-        l2 = "b_ef" if m <= 256 else "ab_el"
-        assert (tiler, cluster, l2) in warmed, m
+    ns["warmup_gelu_nvfp4_gemm"](0)
+    warmed_set = set(warmed)
+    cfg = ns["_default_gelu_nvfp4_config"]
+    l2_fn = ns["_default_gelu_nvfp4_l2_policy"]
+    c14, c12, unf = (
+        ns["_CLUSTER_1X4_MAX_ROWS"],
+        ns["_CLUSTER_1X2_MAX_ROWS"],
+        ns["_UNFUSED_MAX_ROWS"],
+    )
+    # Every row count that reaches the fused path via gemma4_gate_up_gelu_nvfp4
+    # must be warmed up (for both divisible and non-divisible two_d).
+    for m in (unf + 1, c14 + 1, 255, 256, 257, c12, c12 + 1, 4096):
+        for two_d in (384, 5376, 43008):
+            tiler, cluster = cfg(m, two_d)
+            assert (tiler, cluster, l2_fn(m)) in warmed_set, (m, two_d)
+    if unf >= c14:
+        assert ((128, 128), (1, 4), "b_ef") not in warmed_set

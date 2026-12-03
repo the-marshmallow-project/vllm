@@ -79,10 +79,11 @@ def test_pinned_tactic_matches_flashinfer_choice(n, k, m, scale):
     w, w_sf, alpha = _weights(n, k)
     torch.manual_seed(m)
     x_fp4, x_sf = _activation(m, k, scale)
+    scaled_alpha = alpha * scale
     pinned = fi_utils.flashinfer_scaled_fp4_mm(
-        x_fp4, w, x_sf, w_sf, alpha, torch.bfloat16, backend="cute-dsl"
+        x_fp4, w, x_sf, w_sf, scaled_alpha, torch.bfloat16, backend="cute-dsl"
     )
-    stock = _stock_mm_fp4(x_fp4, x_sf, w, w_sf, alpha)
+    stock = _stock_mm_fp4(x_fp4, x_sf, w, w_sf, scaled_alpha)
     assert torch.isfinite(stock).all()
     assert torch.equal(pinned.view(torch.int16), stock.view(torch.int16))
 
@@ -164,3 +165,43 @@ def test_fused_default_config_matches_previous_config(m):
     assert torch.equal(packed, ref_packed)
     assert torch.equal(_scale_rows(sf, m), _scale_rows(ref_sf, m))
     assert round_up(m, 128) == sf.shape[0]
+
+
+@pytest.mark.skipif(
+    not gate_up_gelu.is_fused_gate_up_gelu_nvfp4_supported(),
+    reason="fused gate_up + GeGLU kernel unavailable",
+)
+@pytest.mark.parametrize(
+    ("m", "cluster"),
+    [(16, (1, 4)), (257, (1, 2))],
+)
+@torch.inference_mode()
+def test_fused_cluster_n_guards_non_divisible_two_d(m, cluster):
+    """Non-divisible two_d (3 N-tiles) with cluster_n > 1 must not write OOB."""
+    two_d, small_k = 384, 512
+    w, w_sf, alpha = _weights(two_d, small_k, interleave=True)
+    down_gs_inv = torch.tensor([448.0 * 6.0 / 8.0], device="cuda")
+    torch.manual_seed(m)
+    x_fp4, x_sf = _activation(m, small_k)
+    packed, sf = gate_up_gelu.gemm_gelu_tanh_nvfp4_cute_dsl(
+        x_fp4,
+        w,
+        x_sf,
+        w_sf,
+        alpha,
+        down_gs_inv,
+        mma_tiler_mn=(128, 128),
+        cluster_shape_mn=cluster,
+    )
+    ref_packed, ref_sf = gate_up_gelu.gemm_gelu_tanh_nvfp4_cute_dsl(
+        x_fp4,
+        w,
+        x_sf,
+        w_sf,
+        alpha,
+        down_gs_inv,
+        mma_tiler_mn=(128, 128),
+        cluster_shape_mn=(1, 1),
+    )
+    assert torch.equal(packed, ref_packed)
+    assert torch.equal(_scale_rows(sf, m), _scale_rows(ref_sf, m))
