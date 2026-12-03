@@ -41,6 +41,8 @@ FP8_DTYPE = current_platform.fp8_dtype()
 
 # Scale groups (16 values each) per program: 1024 activation values (Triton fallback).
 _GROUPS_PER_PROGRAM = 64
+# Versioned C ABI symbol (v2 adds `gate_up_interleaved` before `stream_ptr`).
+_CUDA_LAUNCHER_SYMBOL = "launch_gelu_tanh_mul_nvfp4_quant_v2"
 
 
 def _find_nvcc() -> str | None:
@@ -52,12 +54,8 @@ def _find_nvcc() -> str | None:
     return str(candidate) if candidate.is_file() else None
 
 
-def _resolve_cuda_so(major: int, minor: int) -> Path | None:
-    """Return a prebuilt or cached SM100+ shared library for the CUDA kernel."""
-    prebuilt = Path(__file__).with_name("_gelu_tanh_nvfp4_cuda.so")
-    if prebuilt.is_file():
-        return prebuilt
-
+def _compile_cuda_so(major: int, minor: int) -> Path | None:
+    """Return a cached SM100+ shared library compiled from the `.cu` source."""
     cu_path = Path(__file__).with_name("gelu_tanh_nvfp4_quant.cu")
     if not cu_path.is_file():
         return None
@@ -107,24 +105,38 @@ def _resolve_cuda_so(major: int, minor: int) -> Path | None:
     return cached_so
 
 
+def _load_symbol(so_path: Path):
+    try:
+        lib = ctypes.CDLL(str(so_path))
+        return getattr(lib, _CUDA_LAUNCHER_SYMBOL)
+    except (OSError, AttributeError) as exc:
+        logger.warning(
+            "Skipping %s without %s (%s).",
+            so_path,
+            _CUDA_LAUNCHER_SYMBOL,
+            exc,
+        )
+        return None
+
+
 @functools.lru_cache(maxsize=1)
 def _load_cuda_launcher():
     """Load the SM100+ CUDA launcher, compiling and caching it on first use."""
     cap = current_platform.get_device_capability()
     if cap is None or cap.major < 10:
         return None
-    so_path = _resolve_cuda_so(cap.major, cap.minor)
-    if so_path is None:
-        return None
-    try:
-        lib = ctypes.CDLL(str(so_path))
-        fn = lib.launch_gelu_tanh_mul_nvfp4_quant
-    except (OSError, AttributeError) as exc:
-        logger.warning(
-            "Failed to load %s (%s); falling back to Triton.",
-            so_path,
-            exc,
-        )
+    prebuilt = Path(__file__).with_name("_gelu_tanh_nvfp4_cuda.so")
+    so_path: Path | None = None
+    fn = None
+    if prebuilt.is_file():
+        fn = _load_symbol(prebuilt)
+        if fn is not None:
+            so_path = prebuilt
+    if fn is None:
+        so_path = _compile_cuda_so(cap.major, cap.minor)
+        if so_path is not None:
+            fn = _load_symbol(so_path)
+    if fn is None:
         return None
     fn.argtypes = [
         ctypes.c_void_p,

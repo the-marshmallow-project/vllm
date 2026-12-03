@@ -94,8 +94,20 @@ def test_small_rows_match_the_fused_kernel(weights, m):
 @pytest.mark.parametrize("backend", ["cuda", "triton"])
 @torch.inference_mode()
 def test_interleaved_gelu_matches_stacked(monkeypatch, backend):
+    cuda_calls = 0
     if backend == "triton":
         monkeypatch.setattr(gelu_quant, "_load_cuda_launcher", lambda: None)
+    else:
+        launcher = gelu_quant._load_cuda_launcher()
+        if launcher is None:
+            pytest.skip("SM100 CUDA GeGLU+NVFP4 launcher unavailable")
+
+        def spy(*args):
+            nonlocal cuda_calls
+            cuda_calls += 1
+            return launcher(*args)
+
+        monkeypatch.setattr(gelu_quant, "_load_cuda_launcher", lambda: spy)
     torch.manual_seed(1)
     m = 24
     stacked = torch.randn(m, 2 * D, dtype=torch.bfloat16, device="cuda") * 3
@@ -109,6 +121,8 @@ def test_interleaved_gelu_matches_stacked(monkeypatch, backend):
         sf = torch.empty((128, D // 16), dtype=FP8, device="cuda")
         torch.ops.vllm.gelu_tanh_and_mul_nvfp4_quant(packed, sf, x, gs, flag)
         outs.append((packed, sf.view(torch.uint8)))
+    if backend == "cuda":
+        assert cuda_calls == 2
     assert torch.equal(outs[0][0], outs[1][0])
     assert torch.equal(outs[0][1], outs[1][1])
 

@@ -167,7 +167,7 @@ __global__ void gelu_tanh_mul_nvfp4_quant_kernel(
 
 }  // namespace
 
-extern "C" void launch_gelu_tanh_mul_nvfp4_quant(
+extern "C" void launch_gelu_tanh_mul_nvfp4_quant_v2(
     const void* x_ptr,
     void* packed_ptr,
     void* sf_ptr,

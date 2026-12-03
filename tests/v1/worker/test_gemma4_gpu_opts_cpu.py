@@ -842,3 +842,46 @@ def test_gate_up_gelu_op_routes_small_row_counts_to_the_unfused_pair():
         x_fp4 = torch.empty(rows, 8, dtype=torch.uint8)
         op(None, None, x_fp4, None, None, None, None, None)
         assert calls == [path], rows
+
+
+def test_stale_prebuilt_cuda_so_falls_through_to_versioned_symbol(tmp_path):
+    cu_path = ROOT / "vllm/model_executor/layers/fusion/gelu_tanh_nvfp4_quant.cu"
+    cu_text = cu_path.read_text()
+    symbol = next(
+        ast.literal_eval(n.value)
+        for n in ast.parse(KERNEL_PATH.read_text()).body
+        if isinstance(n, ast.Assign)
+        and getattr(n.targets[0], "id", "") == "_CUDA_LAUNCHER_SYMBOL"
+    )
+    assert symbol == "launch_gelu_tanh_mul_nvfp4_quant_v2"
+    assert f"void {symbol}(" in cu_text
+
+    prebuilt = tmp_path / "_gelu_tanh_nvfp4_cuda.so"
+    rebuilt = tmp_path / "rebuilt.so"
+    prebuilt.write_bytes(b"")
+    rebuilt.write_bytes(b"")
+
+    rebuilt_fn = SimpleNamespace()
+    libs = {
+        str(prebuilt): SimpleNamespace(launch_gelu_tanh_mul_nvfp4_quant=object()),
+        str(rebuilt): SimpleNamespace(**{symbol: rebuilt_fn}),
+    }
+    ns = {
+        "functools": __import__("functools"),
+        "Path": lambda _: tmp_path / "gelu_tanh_nvfp4_quant.py",
+        "__file__": str(tmp_path / "gelu_tanh_nvfp4_quant.py"),
+        "_CUDA_LAUNCHER_SYMBOL": symbol,
+        "ctypes": SimpleNamespace(
+            CDLL=lambda p: libs[p], c_void_p=object, c_int64=object, c_int=object
+        ),
+        "current_platform": SimpleNamespace(
+            get_device_capability=lambda: SimpleNamespace(major=10, minor=0)
+        ),
+        "logger": SimpleNamespace(warning=lambda *a: None, info=lambda *a: None),
+        "_compile_cuda_so": lambda maj, min_: rebuilt,
+    }
+    fns = _exec_functions(KERNEL_PATH, ["_load_symbol", "_load_cuda_launcher"], ns)
+    ns["_load_symbol"] = fns["_load_symbol"]
+    loaded = fns["_load_cuda_launcher"]()
+    assert loaded is rebuilt_fn
+    assert len(loaded.argtypes) == 10
