@@ -47,7 +47,8 @@ def make_speculator():
             self.speculative_config = config.speculative_config
             self.enable_adaptive_verification = config.adaptive
             self.pcp_manager = None
-            self.draft_watermarker = None
+            self.draft_watermarker = config.watermarker
+            self.q_only_draft = config.q_only_draft
             self.draft_tokens = torch.full((4, 15), 7, device=device)
             self.calls = []
             self.row_mappings = []
@@ -78,8 +79,9 @@ def make_speculator():
     class RowPool:
         """Stands in for pinned host memory the GPU reads."""
 
-        def __init__(self, size, dtype):
+        def __init__(self, size, dtype, max_concurrency=None):
             self.size, self.dtype = size, dtype
+            self.max_concurrency = max_concurrency
 
         def copy_to_whole_uva(self, x):
             assert len(x) <= self.size
@@ -125,6 +127,9 @@ def make_speculator():
         attach=True,
         parallel=None,
         adaptive=False,
+        q_only_draft=False,
+        watermarker=None,
+        max_concurrent_batches=2,
     ):
         topology = dict.fromkeys(
             (
@@ -141,6 +146,9 @@ def make_speculator():
             parallel_config=SimpleNamespace(**topology),
             model_config=SimpleNamespace(enable_prompt_embeds=False),
             adaptive=adaptive,
+            q_only_draft=q_only_draft,
+            watermarker=watermarker,
+            max_concurrent_batches=max_concurrent_batches,
             speculative_config=SimpleNamespace(draft_sample_method="greedy"),
         )
         spec = namespace["Gemma4PromptLookupSpeculator"](config, torch.device("cpu"))
@@ -409,7 +417,7 @@ def _mark_rows(spec, batch, computed=None, scheduled=None, prefill_len=None):
 
 def test_marked_rows_stay_in_the_batch_with_negative_request_rows(make_speculator):
     spec, batch, _, lookup = make_speculator(
-        limits=(128, 1, 128, 1), indices=(3, 0, 1, 2)
+        limits=(128, 1, 128, 1), indices=(3, 0, 1, 2), q_only_draft=True
     )
     _mark_rows(spec, batch)
     result = propose(spec, batch)
@@ -418,6 +426,7 @@ def test_marked_rows_stay_in_the_batch_with_negative_request_rows(make_speculato
     assert spec.subset_calls == []
     assert [m[:4] for m in spec.row_mappings] == [[-1, 0, -1, 2]]
     assert spec.q_only_row_idx_mapping is None
+    assert spec.last_draft_skipped_rows == 2
     assert lookup.call_args.args[2][:4].tolist() == [-1, 0, -1, 2]
     # Lookup flags are left to the lookup kernel, which skips marked rows.
     assert spec.lookup_extended.tolist() == [1, 1, 1, 1]
@@ -426,7 +435,7 @@ def test_marked_rows_stay_in_the_batch_with_negative_request_rows(make_speculato
 
 def test_non_final_prefill_chunks_are_marked(make_speculator):
     spec, batch, _, lookup = make_speculator(
-        limits=(128, 128, 128, 128), indices=(0, 1, 2)
+        limits=(128, 128, 128, 128), indices=(0, 1, 2), q_only_draft=True
     )
     # Row 0 decodes, row 1 prefills a non-final chunk, row 2 its last chunk.
     _mark_rows(
@@ -438,17 +447,21 @@ def test_non_final_prefill_chunks_are_marked(make_speculator):
     )
     propose(spec, batch)
     assert [m[:3] for m in spec.row_mappings] == [[0, -1, 2]]
+    assert spec.last_draft_skipped_rows == 1
     assert lookup.call_args.args[2][:3].tolist() == [0, -1, 2]
 
 
 def test_batch_of_unread_rows_skips_drafting(make_speculator):
-    spec, batch, states, lookup = make_speculator(limits=(128, 128, 128, 128))
+    spec, batch, states, lookup = make_speculator(
+        limits=(128, 128, 128, 128), q_only_draft=True
+    )
     states.prefill_only = np.array([True, False, False, False])
     spec.attach_request_states(states)
     _mark_rows(spec, batch, computed=[0, 0], scheduled=[64, 64], prefill_len=[64, 300])
     result = propose(spec, batch, sampled=0)
     assert not result.any()
     assert spec.calls == [] and spec.subset_calls == []
+    assert spec.last_draft_skipped_rows == 2
     assert spec.lookup_extended.tolist() == [0, 0, 1, 1]
     lookup.assert_not_called()
 
@@ -459,7 +472,7 @@ def test_batch_of_unread_rows_skips_drafting(make_speculator):
 )
 def test_row_marking_keeps_the_original_proposal_otherwise(make_speculator, change):
     spec, batch, _, lookup = make_speculator(
-        limits=(128, 128, 128, 128), indices=(0, 1)
+        limits=(128, 128, 128, 128), indices=(0, 1), q_only_draft=True
     )
     _mark_rows(
         spec, batch, computed=[400, 64], scheduled=[1, 64], prefill_len=[100, 400]
@@ -477,13 +490,16 @@ def test_row_marking_keeps_the_original_proposal_otherwise(make_speculator, chan
         kwargs["dummy_run"] = True
     propose(spec, batch, **kwargs)
     assert spec.row_mappings == [None] and spec.subset_calls == []
+    assert spec.last_draft_skipped_rows == (0 if change == "decode_only" else None)
     if change != "dummy_run":
         assert lookup.call_args.args[2] is not None
         assert lookup.call_args.args[2].tolist() == [0, 1]
 
 
 def test_row_mapping_is_cleared_when_the_proposal_raises(make_speculator):
-    spec, batch, _, _ = make_speculator(limits=(128, 1, 128, 1), indices=(0, 1))
+    spec, batch, _, _ = make_speculator(
+        limits=(128, 1, 128, 1), indices=(0, 1), q_only_draft=True
+    )
     _mark_rows(spec, batch)
     spec.propose_error = RuntimeError("boom")
     parent = type(spec).__mro__[1]
@@ -499,3 +515,54 @@ def test_row_mapping_is_cleared_when_the_proposal_raises(make_speculator):
     finally:
         parent.propose = original
     assert spec.q_only_row_idx_mapping is None
+
+
+def test_row_pool_depth_covers_post_copy_event_async_steps_and_gates_support(
+    make_speculator,
+):
+    spec_async, *_ = make_speculator(q_only_draft=True, max_concurrent_batches=2)
+    assert spec_async.row_idx_mapping_pool is not None
+    assert spec_async.row_idx_mapping_pool.max_concurrency == 3
+
+    spec_sync, *_ = make_speculator(q_only_draft=True, max_concurrent_batches=1)
+    assert spec_sync.row_idx_mapping_pool is not None
+    assert spec_sync.row_idx_mapping_pool.max_concurrency == 2
+
+    spec_not_q, *_ = make_speculator(q_only_draft=False)
+    assert spec_not_q.row_idx_mapping_pool is None
+
+    spec_watermarked, *_ = make_speculator(q_only_draft=True, watermarker=object())
+    assert spec_watermarked.row_idx_mapping_pool is None
+
+
+def test_worker_draft_row_skip_rpc_dev_mode_and_validation(monkeypatch):
+    from vllm import envs
+    from vllm.v1.worker.gpu_worker import Worker
+
+    worker = object.__new__(Worker)
+    spec = SimpleNamespace(
+        draft_row_skip=False,
+        row_idx_mapping_pool=object(),
+        q_only_draft=True,
+    )
+    worker.model_runner = SimpleNamespace(speculator=spec)
+
+    monkeypatch.setattr(envs, "VLLM_SERVER_DEV_MODE", False)
+    with pytest.raises(RuntimeError, match="VLLM_SERVER_DEV_MODE"):
+        worker.get_draft_row_skip()
+    with pytest.raises(RuntimeError, match="VLLM_SERVER_DEV_MODE"):
+        worker.set_draft_row_skip(True)
+
+    monkeypatch.setattr(envs, "VLLM_SERVER_DEV_MODE", True)
+    assert worker.get_draft_row_skip() == {
+        "enabled": False,
+        "supported": True,
+        "applies_from_recorder_step": None,
+    }
+    with pytest.raises(ValueError, match="bool"):
+        worker.set_draft_row_skip(1)  # type: ignore[arg-type]
+    assert worker.set_draft_row_skip(True)["enabled"] is True
+    assert spec.draft_row_skip is True
+
+    spec.row_idx_mapping_pool = None
+    assert worker.get_draft_row_skip()["supported"] is False

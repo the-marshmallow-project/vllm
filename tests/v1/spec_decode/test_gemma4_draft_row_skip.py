@@ -181,7 +181,19 @@ def record_marked_steps(worker, records: list) -> None:
         def recording_prepare(*prepare_args, **prepare_kwargs):
             mapping = speculator.q_only_row_idx_mapping
             if mapping is not None:
-                marked.append(mapping.tolist())
+                marked_row_ids = mapping.tolist()
+                marked.append(marked_row_ids)
+                # Poison target hidden states for marked rows (mimicking
+                # VLLM_GEMMA4_LAST_LAYER_SKIP=1) so any read of unread rows
+                # surfaces immediately as NaN.
+                if speculator._q_only_inputs is not None:
+                    hs, *rest = speculator._q_only_inputs
+                    poisoned_hs = hs.clone()
+                    qsl = input_batch.query_start_loc[: num_reqs + 1].tolist()
+                    for row_i, req_idx in enumerate(marked_row_ids[:num_reqs]):
+                        if req_idx < 0:
+                            poisoned_hs[qsl[row_i] : qsl[row_i + 1]] = float("nan")
+                    speculator._q_only_inputs = (poisoned_hs, *rest)
             return prepare(*prepare_args, **prepare_kwargs)
 
         num_reqs = input_batch.num_reqs
@@ -361,3 +373,52 @@ def test_marked_rows_change_no_decoding_draft(engine):
     assert len(records) == num_records
     assert marked_outputs == every_row_outputs
     assert len(marked_outputs) == 6
+
+
+def test_marked_rows_match_under_async_scheduling(tmp_path):
+    """Under async_scheduling=True without per-step host syncs, back-to-back
+    multi-chunk mixed steps keep the UVA row-mapping ring isolated and match
+    every-row outputs."""
+    target, draft = write_models(tmp_path / "gemma4_tiny_async")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        mp.setenv("VLLM_SERVER_DEV_MODE", "1")
+        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        async_engine = LLMEngine.from_engine_args(
+            EngineArgs(
+                model=target,
+                load_format="dummy",
+                skip_tokenizer_init=True,
+                dtype="bfloat16",
+                max_model_len=1024,
+                max_num_seqs=8,
+                max_num_batched_tokens=128,
+                gpu_memory_utilization=0.5,
+                enable_prefix_caching=True,
+                async_scheduling=True,
+                speculative_config={
+                    "method": "mtp",
+                    "model": draft,
+                    "num_speculative_tokens": 15,
+                    "draft_sample_method": "greedy",
+                    "enable_adaptive_verification": False,
+                },
+            )
+        )
+        try:
+            async_engine.collective_rpc(randomize)
+            pool_depth = async_engine.collective_rpc(
+                lambda w: w.model_runner.speculator.row_idx_mapping_pool.max_concurrency
+            )[0]
+            assert pool_depth >= 3
+            async_engine.collective_rpc("set_draft_row_skip", args=(True,))
+            async_engine.reset_prefix_cache()
+            marked_outputs = serve(async_engine, "async_on")
+            async_engine.collective_rpc("set_draft_row_skip", args=(False,))
+            async_engine.reset_prefix_cache()
+            every_row_outputs = serve(async_engine, "async_off")
+            assert marked_outputs == every_row_outputs
+            assert len(marked_outputs) == 6
+        finally:
+            del async_engine
+    torch.cuda.empty_cache()
