@@ -79,6 +79,8 @@ def make_speculator():
         "prompt_lookup": lookup,
         "LOG_EVERY": 4096,
         "Any": Any,
+        "flight_recorder": SimpleNamespace(get=lambda: None),
+        "_to_device": lambda name, array, out: out.copy_(torch.from_numpy(array)),
     }
     helper_path = path.with_name("prefill.py")
     policy = next(

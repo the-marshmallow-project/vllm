@@ -42,6 +42,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self._q_only_inputs: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
         ) = None
+        # Target batch rows a Q-only draft runs on, when not every row drafts.
+        self._q_only_rows: torch.Tensor | None = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
@@ -106,8 +108,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 num_rejected,
                 last_sampled,
                 next_prefill_tokens,
+                self._q_only_rows
+                if self._q_only_rows is not None
+                else input_batch.idx_mapping,
                 hidden_states.shape[1],
                 self.max_num_reqs,
+                HAS_ACTIVE_ROWS=self._q_only_rows is not None,
                 BLOCK_SIZE=1024,
             )
             return
@@ -803,13 +809,17 @@ def _prepare_q_only_decode_inputs_kernel(
     num_rejected_ptr,
     last_sampled_ptr,
     next_prefill_tokens_ptr,
+    active_rows_ptr,
     hidden_size,
     max_num_reqs,
+    HAS_ACTIVE_ROWS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Inputs of a Q-only draft step 0: per request, the next token, the target
     hidden state and position of its last accepted token, and the sequence
-    length without rejected tokens. From vLLM PR #60689."""
+    length without rejected tokens. From vLLM PR #60689.
+
+    With HAS_ACTIVE_ROWS, draft row i is target batch row active_rows[i]."""
     req_idx = tl.program_id(0)
     num_reqs = tl.num_programs(0) - 1
 
@@ -827,12 +837,15 @@ def _prepare_q_only_decode_inputs_kernel(
             tl.store(draft_seq_lens_ptr + block, 0, mask=block < max_num_reqs)
         return
 
-    query_end = tl.load(query_start_loc_ptr + req_idx + 1)
-    num_rejected = tl.load(num_rejected_ptr + req_idx)
+    row = req_idx
+    if HAS_ACTIVE_ROWS:
+        row = tl.load(active_rows_ptr + req_idx).to(tl.int32)
+    query_end = tl.load(query_start_loc_ptr + row + 1)
+    num_rejected = tl.load(num_rejected_ptr + row)
     last_token_index = (query_end - num_rejected - 1).to(tl.int64)
 
-    req_state_idx = tl.load(idx_mapping_ptr + req_idx)
-    num_sampled = tl.load(num_sampled_ptr + req_idx)
+    req_state_idx = tl.load(idx_mapping_ptr + row)
+    num_sampled = tl.load(num_sampled_ptr + row)
     if num_sampled > 0:
         next_token = tl.load(last_sampled_ptr + req_state_idx).to(tl.int32)
     else:
@@ -843,7 +856,7 @@ def _prepare_q_only_decode_inputs_kernel(
     tl.store(draft_positions_ptr + req_idx, pos)
     tl.store(sample_src_positions_ptr + req_idx, pos + 1)
 
-    target_seq_len = tl.load(target_seq_lens_ptr + req_idx)
+    target_seq_len = tl.load(target_seq_lens_ptr + row)
     tl.store(draft_seq_lens_ptr + req_idx, target_seq_len - num_rejected)
 
     src_row_ptr = (

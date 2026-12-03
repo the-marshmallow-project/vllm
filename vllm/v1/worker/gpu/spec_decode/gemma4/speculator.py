@@ -25,6 +25,7 @@ from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
+from vllm.v1.worker.gpu.prefill_only import _to_device
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
 )
@@ -84,12 +85,13 @@ class Gemma4Speculator(TargetDependentARSpeculator):
                 self.max_num_reqs, dtype=torch.int64, device=self.device
             )
             self.prefill_req_indices = torch.empty_like(self.compact_row_indices)
-            self.compact_block_table_backup = [
-                torch.empty_like(table) for table in block_tables.input_block_tables
-            ]
-            self.compact_slot_mapping_backup = torch.empty_like(
-                block_tables.slot_mappings
-            )
+            if not self.q_only_draft:
+                self.compact_block_table_backup = [
+                    torch.empty_like(table) for table in block_tables.input_block_tables
+                ]
+                self.compact_slot_mapping_backup = torch.empty_like(
+                    block_tables.slot_mappings
+                )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         super().init_cudagraph_manager(cudagraph_mode)
@@ -106,6 +108,7 @@ class Gemma4Speculator(TargetDependentARSpeculator):
                 decode_query_lens={1: self.max_num_reqs},
             )
             if getattr(self, "skip_prefill_draft", False)
+            and not self.q_only_draft
             and can_compact_gemma4_prefill(
                 getattr(self, "model_state", None), self.vllm_config.model_config
             )
@@ -165,9 +168,23 @@ class Gemma4Speculator(TargetDependentARSpeculator):
     ) -> torch.Tensor:
         """Draft only selected requests; Gemma's Q-only queries share frozen KV."""
         num_reqs = len(active_rows)
-        self.compact_row_indices[:num_reqs].copy_(
-            torch.from_numpy(active_rows), non_blocking=True
+        rows = _to_device(
+            "draft_rows", active_rows, out=self.compact_row_indices[:num_reqs]
         )
+        if self.q_only_draft:
+            return self._propose_q_only_rows(
+                input_batch,
+                active_rows,
+                rows,
+                last_hidden_states,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                num_speculative_steps,
+            )
         packed = select_gemma4_prefill_inputs(
             input_batch,
             active_rows,
@@ -176,7 +193,7 @@ class Gemma4Speculator(TargetDependentARSpeculator):
             num_rejected,
             last_sampled,
             next_prefill_tokens,
-            row_indices=self.compact_row_indices[:num_reqs],
+            row_indices=rows,
         )
         self._copy_request_inputs(num_reqs, packed.idx_mapping, temperature, seeds)
         self.input_buffers.input_ids[:num_reqs].copy_(packed.input_ids)
@@ -217,79 +234,70 @@ class Gemma4Speculator(TargetDependentARSpeculator):
             ):
                 torch.index_select(backup, 0, packed.row_indices, out=table[:num_reqs])
                 table[num_reqs:].zero_()
-            q_only = getattr(self, "q_only_draft", False)
-            if q_only:
-                # Draft step 0 decodes from each request's last accepted token.
-                self.sample_src_positions[:num_reqs].copy_(packed.positions + 1)
-                self.sample_src_positions[num_reqs:].zero_()
-            else:
-                batch_desc, _ = dispatch_cg_and_sync_dp(
-                    self.prefill_cudagraph_manager,
-                    num_reqs,
-                    num_reqs,
-                    uniform_token_count=1,
-                    dp_size=self.dp_size,
-                    dp_rank=self.dp_rank,
+            batch_desc, _ = dispatch_cg_and_sync_dp(
+                self.prefill_cudagraph_manager,
+                num_reqs,
+                num_reqs,
+                uniform_token_count=1,
+                dp_size=self.dp_size,
+                dp_rank=self.dp_rank,
+            )
+            self.hidden_states[num_reqs : batch_desc.num_tokens].zero_()
+            self.input_buffers.input_ids[num_reqs : batch_desc.num_tokens].zero_()
+            self.input_buffers.positions[num_reqs : batch_desc.num_tokens].zero_()
+            self.input_buffers.is_padding[:num_reqs].fill_(False)
+            self.input_buffers.is_padding[num_reqs : batch_desc.num_tokens].fill_(True)
+            self._prepare_eplb_forward(num_reqs)
+            self.on_prefill_begin(num_reqs)
+            try:
+                slot_mappings = self.block_tables.compute_slot_mappings(
+                    packed.idx_mapping,
+                    self.input_buffers.query_start_loc[: num_reqs + 1],
+                    self.input_buffers.positions[:num_reqs],
+                    batch_desc.num_tokens,
                 )
-                self.hidden_states[num_reqs : batch_desc.num_tokens].zero_()
-                self.input_buffers.input_ids[num_reqs : batch_desc.num_tokens].zero_()
-                self.input_buffers.positions[num_reqs : batch_desc.num_tokens].zero_()
-                self.input_buffers.is_padding[:num_reqs].fill_(False)
-                self.input_buffers.is_padding[num_reqs : batch_desc.num_tokens].fill_(
-                    True
+                metadata = self._build_uniform_attn_metadata(
+                    batch_desc=batch_desc,
+                    num_reqs=num_reqs,
+                    num_query_per_req=1,
+                    seq_lens_cpu_upper_bound=packed.seq_lens_cpu_upper_bound,
+                    step=0,
                 )
-                self._prepare_eplb_forward(num_reqs)
-                self.on_prefill_begin(num_reqs)
-                try:
-                    slot_mappings = self.block_tables.compute_slot_mappings(
-                        packed.idx_mapping,
-                        self.input_buffers.query_start_loc[: num_reqs + 1],
-                        self.input_buffers.positions[:num_reqs],
+                if batch_desc.cg_mode == CUDAGraphMode.FULL:
+                    assert self.prefill_cudagraph_manager is not None
+                    self.prefill_cudagraph_manager.run_fullgraph(batch_desc)
+                else:
+                    self._prefill(
+                        num_reqs,
                         batch_desc.num_tokens,
+                        metadata,
+                        build_slot_mappings_by_layer(
+                            slot_mappings, self.kv_cache_config
+                        ),
+                        num_tokens_across_dp=None,
+                        cudagraph_runtime_mode=batch_desc.cg_mode,
                     )
-                    metadata = self._build_uniform_attn_metadata(
-                        batch_desc=batch_desc,
-                        num_reqs=num_reqs,
-                        num_query_per_req=1,
-                        seq_lens_cpu_upper_bound=packed.seq_lens_cpu_upper_bound,
-                        step=0,
-                    )
-                    if batch_desc.cg_mode == CUDAGraphMode.FULL:
-                        assert self.prefill_cudagraph_manager is not None
-                        self.prefill_cudagraph_manager.run_fullgraph(batch_desc)
-                    else:
-                        self._prefill(
-                            num_reqs,
-                            batch_desc.num_tokens,
-                            metadata,
-                            build_slot_mappings_by_layer(
-                                slot_mappings, self.kv_cache_config
-                            ),
-                            num_tokens_across_dp=None,
-                            cudagraph_runtime_mode=batch_desc.cg_mode,
-                        )
-                finally:
-                    self.on_prefill_end(num_reqs)
-            if num_speculative_steps > (0 if q_only else 1):
-                if not q_only:
-                    self.hidden_states[num_reqs : self.max_num_reqs].zero_()
-                    self.input_buffers.positions[num_reqs : self.max_num_reqs].zero_()
-                    self.sample_src_positions[num_reqs:].zero_()
-                    _prepare_decode_inputs_kernel[(num_reqs + 1,)](
-                        self.draft_tokens[:num_reqs, 0],
-                        self.draft_tokens.stride(0),
-                        packed.target_seq_lens,
-                        packed.num_rejected,
-                        self.input_buffers.input_ids,
-                        self.input_buffers.positions,
-                        self.sample_src_positions,
-                        self.input_buffers.query_start_loc,
-                        self.input_buffers.seq_lens,
-                        self.max_model_len,
-                        self.max_num_reqs,
-                        BLOCK_SIZE=1024,
-                        ADVANCE_DRAFT_POSITIONS=False,
-                    )
+            finally:
+                self.on_prefill_end(num_reqs)
+            if num_speculative_steps > 1:
+                self.hidden_states[num_reqs : self.max_num_reqs].zero_()
+                self.input_buffers.positions[num_reqs : self.max_num_reqs].zero_()
+                self.sample_src_positions[num_reqs:].zero_()
+                _prepare_decode_inputs_kernel[(num_reqs + 1,)](
+                    self.draft_tokens[:num_reqs, 0],
+                    self.draft_tokens.stride(0),
+                    packed.target_seq_lens,
+                    packed.num_rejected,
+                    self.input_buffers.input_ids,
+                    self.input_buffers.positions,
+                    self.sample_src_positions,
+                    self.input_buffers.query_start_loc,
+                    self.input_buffers.seq_lens,
+                    self.max_model_len,
+                    self.max_num_reqs,
+                    BLOCK_SIZE=1024,
+                    ADVANCE_DRAFT_POSITIONS=False,
+                )
                 batch_desc, _ = dispatch_cg_and_sync_dp(
                     self.decode_cudagraph_manager,
                     num_reqs,
@@ -329,6 +337,64 @@ class Gemma4Speculator(TargetDependentARSpeculator):
             ):
                 table.copy_(backup)
             self.block_tables.slot_mappings.copy_(self.compact_slot_mapping_backup)
+
+    def _propose_q_only_rows(
+        self,
+        input_batch,
+        active_rows: np.ndarray,
+        rows: torch.Tensor,
+        last_hidden_states: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        num_speculative_steps: int,
+    ) -> torch.Tensor:
+        """Run the Q-only draft steps on the target batch rows `rows` only.
+
+        Draft row i decodes from batch row rows[i], as the whole-batch Q-only
+        path does for every row. The drafter reads the target's block tables,
+        so their first rows become those of `rows`; nothing reads them again
+        before the next step's input preparation gathers them anew.
+        """
+        num_reqs = len(active_rows)
+        self._copy_request_inputs(
+            num_reqs, input_batch.idx_mapping.index_select(0, rows), temperature, seeds
+        )
+        for table in self.block_tables.input_block_tables:
+            table[:num_reqs] = table.index_select(0, rows)
+            table[num_reqs : input_batch.num_reqs].zero_()
+        seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound[
+            torch.from_numpy(active_rows)
+        ]
+        self.draft_max_seq_len = min(
+            int(seq_lens_cpu_upper_bound.max()) + num_speculative_steps,
+            self.max_model_len,
+        )
+        self._q_only_inputs = (
+            last_hidden_states,
+            num_sampled,
+            last_sampled,
+            next_prefill_tokens,
+        )
+        self._q_only_rows = rows
+        try:
+            self._run_multi_step_decode(
+                input_batch,
+                num_rejected,
+                num_reqs,
+                False,
+                None,
+                seq_lens_cpu_upper_bound,
+                False,
+                num_speculative_steps,
+            )
+        finally:
+            self._q_only_inputs = None
+            self._q_only_rows = None
+        return self.draft_tokens[:num_reqs]
 
     @property
     def q_only_draft(self) -> bool:

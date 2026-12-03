@@ -30,6 +30,8 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
+from vllm.v1.metrics import flight_recorder
+from vllm.v1.worker.gpu.prefill_only import _to_device
 from vllm.v1.worker.gpu.spec_decode.gemma4.config import (
     MTP_DRAFT_STEPS,
     PROMPT_LOOKUP_MAX,
@@ -207,9 +209,15 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
 
     # Set from num_speculative_tokens in __init__.
     lookup_enabled = True
+    # With a Q-only drafter, steps where some rows skip drafting run the
+    # drafter on the other rows only; off, it runs on every row. Switched in
+    # development mode by `Worker.set_compact_q_only_draft`.
+    compact_q_only_draft = True
+    flight: "flight_recorder.FlightRecorder | None" = None
 
     def __init__(self, vllm_config, device: torch.device, req_states=None):
         super().__init__(vllm_config, device)
+        self.flight = flight_recorder.get()
         self.lookup_enabled = self.num_speculative_steps > MTP_DRAFT_STEPS
         if not self.lookup_enabled:
             return
@@ -338,6 +346,7 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
             self.lookup_extended.index_fill_(
                 0, input_batch.idx_mapping[: input_batch.num_reqs], 0
             )
+            self._record_draft_path("skip")
             return self.lookup_drafts[: input_batch.num_reqs].fill_(-1)
 
         active_rows = None
@@ -384,9 +393,11 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
                     self.lookup_extended.index_fill_(
                         0, input_batch.idx_mapping[: input_batch.num_reqs], 0
                     )
+                    self._record_draft_path("skip")
                     return out
                 if (
                     np.any(skip_draft)
+                    and (self.compact_q_only_draft or not self.q_only_draft)
                     and can_compact_gemma4_prefill(
                         getattr(self, "model_state", None),
                         self.vllm_config.model_config,
@@ -407,13 +418,17 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
                         seeds,
                         mtp_steps,
                     )
-                    prefill_indices = indices[skip_draft]
-                    self.prefill_req_indices[: len(prefill_indices)].copy_(
-                        torch.from_numpy(prefill_indices), non_blocking=True
-                    )
+                    prefill_indices = indices[skip_draft].astype(np.int64)
                     self.lookup_extended.index_fill_(
-                        0, self.prefill_req_indices[: len(prefill_indices)], 0
+                        0,
+                        _to_device(
+                            "draft_skip_rows",
+                            prefill_indices,
+                            out=self.prefill_req_indices[: len(prefill_indices)],
+                        ),
+                        0,
                     )
+                    self._record_draft_path("compact")
         if draft is None:
             # A Q-only drafter decodes one token per request from its last
             # accepted token, so warm-up rows need no draft prefill; the
@@ -439,6 +454,8 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
                 is_profile=is_profile,
                 num_speculative_tokens=mtp_steps,
             )
+            if not dummy_run and not is_profile:
+                self._record_draft_path("full" if mtp_steps else "skip")
         if dummy_run or is_profile or mtp_steps == 0 or self.token_ids is None:
             return draft
         assert self.total_len is not None
@@ -474,6 +491,10 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
             full_out.index_copy_(0, self.compact_row_indices[:num_reqs], out)
             return full_out
         return out
+
+    def _record_draft_path(self, path: str) -> None:
+        if self.flight is not None:
+            self.flight.on_draft_path(path)
 
     def _log_stats(self) -> None:
         stats = dict(zip(STATS, self.lookup_stats.tolist(), strict=True))

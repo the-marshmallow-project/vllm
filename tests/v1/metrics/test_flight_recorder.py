@@ -239,6 +239,36 @@ def test_two_steps_in_flight(setup):
     assert cost["schedule"] > 0 and cost["update"] > 0 and cost["wrappers"] > 0
 
 
+def test_draft_path_lands_on_the_step_that_proposed(setup):
+    """The drafter reports its path in `sample_tokens`, after that step's
+    `execute_model`; a step that proposes nothing keeps ""."""
+    recorder, engine = setup
+    scheduler = engine.scheduler
+    so1, so2, so3 = (scheduler_output({"reply": 1}) for _ in range(3))
+    scheduler.outputs = [so1, so2, so3]
+    sample_tokens = engine.model_executor.sample_tokens
+    paths = iter(["compact", None, "full"])
+
+    def proposing_sample_tokens(*args, **kwargs):
+        path = next(paths)
+        if path is not None:
+            recorder.on_draft_path(path)
+        return sample_tokens(*args, **kwargs)
+
+    engine.model_executor.sample_tokens = proposing_sample_tokens
+    # Async scheduling: later steps launch before earlier outputs are processed.
+    for so in (scheduler.schedule(), scheduler.schedule(), scheduler.schedule()):
+        engine.model_executor.execute_model(so, non_block=True)
+        engine.model_executor.sample_tokens(None, non_block=True)
+    assert recorder.next_step == 3
+    for so in (so1, so2, so3):
+        engine._wait_for_output("future")
+        scheduler.update_from_output(so, None)
+
+    rows = recorder.drain()["steps"]
+    assert [col(row, "draft_path") for row in rows] == ["compact", "", "full"]
+
+
 def test_gpu_timing_is_read_at_drains_without_blocking(setup):
     recorder, engine = setup
     scheduler = engine.scheduler

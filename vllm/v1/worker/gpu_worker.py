@@ -1808,6 +1808,35 @@ class Worker(WorkerBase):
         dead_branches.ENABLED = enabled
         return enabled
 
+    def set_compact_q_only_draft(self, enabled: bool) -> dict[str, Any]:
+        """Switch whether a Gemma 4 Q-only MTP drafter, in steps where some
+        rows skip drafting, runs on the other rows only (`True`, the default)
+        or on every row, for development-mode load tests.
+
+        Applies from the next step proposed. Returns the value in force and the
+        flight recorder's `step` it applies from (None when the recorder is
+        off).
+        """
+        if not envs.VLLM_SERVER_DEV_MODE:
+            raise RuntimeError(
+                "set_compact_q_only_draft requires VLLM_SERVER_DEV_MODE=1"
+            )
+        if not isinstance(enabled, bool):
+            raise ValueError(f"enabled must be a bool, got {enabled!r}")
+        speculator = getattr(self.model_runner, "speculator", None)
+        if not hasattr(speculator, "compact_q_only_draft"):
+            raise ValueError("The drafter is not Gemma 4 MTP with prompt lookup")
+        speculator.compact_q_only_draft = enabled
+        recorder = flight_recorder.get()
+        current = {
+            "compact_q_only_draft": enabled,
+            "applies_from_recorder_step": (
+                recorder.next_step if recorder is not None else None
+            ),
+        }
+        logger.info("Compact Q-only draft set: %s", current)
+        return current
+
     def flight_profile_python(
         self, seconds: float, rate: int = 50
     ) -> dict[str, Any] | None:

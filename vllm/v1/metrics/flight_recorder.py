@@ -70,6 +70,9 @@ STEP_COLUMNS = (
     "decode_reqs",
     "decode_tokens",
     "spec_tokens",
+    # Which rows the drafter ran on: "skip" none, "compact" only those that
+    # decode, "full" all ("" when the step proposed no drafts).
+    "draft_path",
     "reply_reqs",
     "reply_tokens",
     "warmup_reqs",
@@ -271,6 +274,7 @@ class FlightRecorder:
         self._cost_ns = [0] * len(COST_CATEGORIES)
         template: list[Any] = [0] * _NUM_STEP_COLUMNS
         template[_S["cg_mode"]] = ""
+        template[_S["draft_path"]] = ""
         template[_S["gpu"]] = GPU_NONE
         for name in (*_GPU_TIME_COLUMNS, "kv_usage"):
             template[_S[name]] = None
@@ -867,6 +871,13 @@ class FlightRecorder:
         self._count("gpu_step")
         self._gpu_spent(start)
 
+    def on_draft_path(self, path: str) -> None:
+        """In `sample_tokens`, which follows the step's `execute_model`: the
+        rows the drafter ran on (see the `draft_path` column)."""
+        row = self._last_exec_row
+        if self.active and row is not None:
+            row[_S["draft_path"]] = path
+
     def _harvest(self) -> None:
         """Read the GPU times of finished steps, without blocking."""
         cuda, pending = self._cuda, self._gpu_pending
@@ -912,6 +923,11 @@ class FlightRecorder:
         self._copies.append((time.monotonic(), is_store, num_blocks, pair))
 
     # ------------------------------------------------------------------ output
+
+    @property
+    def next_step(self) -> int:
+        """The `step` of the next row recorded."""
+        return self._step
 
     def drain(self) -> dict[str, Any]:
         """Return and clear the rows gathered since the last drain."""

@@ -31,12 +31,14 @@ class _ToDevice:
     def __init__(self) -> None:
         self._pools: dict[str, UvaBufferPool] = {}
 
-    def __call__(self, name: str, array: np.ndarray) -> torch.Tensor:
+    def __call__(
+        self, name: str, array: np.ndarray, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         dtype = torch.from_numpy(array[:0]).dtype
         pool = self._pools.get(name)
         if pool is None or pool.dtype != dtype:
             pool = self._pools[name] = UvaBufferPool(max(len(array), 1024), dtype)
-        return pool.copy_to_gpu(array)
+        return pool.copy_to_gpu(array, out)
 
 
 _to_device = _ToDevice()

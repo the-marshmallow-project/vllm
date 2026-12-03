@@ -398,6 +398,7 @@ def compact_runtime(packing, inputs):
         "select_gemma4_prefill_inputs": packing.select_gemma4_prefill_inputs,
         "dispatch_cg_and_sync_dp": dispatch,
         "_prepare_decode_inputs_kernel": PrepareDecodeKernel(),
+        "_to_device": lambda name, array, out: out.copy_(torch.from_numpy(array)),
         "os": os,
         "build_slot_mappings_by_layer": lambda slots, config: {"draft": slots},
         "torch": torch,
@@ -465,6 +466,8 @@ def compact_runtime(packing, inputs):
     runtime.decode_cudagraph_manager = Graph()
     runtime.supports_decode_metadata_update = True
     runtime.pcp_manager = None
+    # The draft-prefill path; the Q-only tests turn it off.
+    runtime.enable_adaptive_verification = True
     runtime.draft_logits = None
 
     class Tables:
@@ -755,18 +758,21 @@ def test_compact_capture_uses_own_buffers_and_restores_original_manager(
 
 
 @pytest.mark.parametrize(
-    "enabled,mode,expected",
+    "enabled,q_only,mode,expected",
     [
-        (True, GraphMode.FULL, GraphMode.FULL_DECODE_ONLY),
-        (True, GraphMode.NONE, GraphMode.NONE),
-        (False, GraphMode.FULL, None),
+        (True, False, GraphMode.FULL, GraphMode.FULL_DECODE_ONLY),
+        (True, False, GraphMode.NONE, GraphMode.NONE),
+        (False, False, GraphMode.FULL, None),
+        # A Q-only drafter has no draft prefill to capture.
+        (True, True, GraphMode.FULL, None),
     ],
 )
 def test_compact_graph_manager_is_separate_and_opt_in(
-    compact_runtime, enabled, mode, expected
+    compact_runtime, enabled, q_only, mode, expected
 ):
     runtime, _ = compact_runtime
     runtime.skip_prefill_draft = enabled
+    runtime.enable_adaptive_verification = not q_only
     runtime.init_cudagraph_manager(mode)
     assert runtime.prefill_cudagraph_manager.kind == "original"
     assert runtime.decode_cudagraph_manager.kind == "decode"
@@ -777,6 +783,54 @@ def test_compact_graph_manager_is_separate_and_opt_in(
         assert manager.mode == expected
         assert manager.decode_query_len == 1
         assert manager is not runtime.prefill_cudagraph_manager
+
+
+@pytest.mark.parametrize("rows", [[1, 3], [3, 1], [0, 2]])
+def test_q_only_rows_decode_from_step_zero_on_their_block_tables(
+    compact_runtime, inputs, rows
+):
+    runtime, _ = compact_runtime
+    runtime.enable_adaptive_verification = False
+    runtime.rows = rows
+    tables = [t.clone() for t in runtime.block_tables.input_block_tables]
+    seen = {}
+
+    def run_multi_step_decode(batch, rejected, n, skip, sync, bounds, *args):
+        seen.update(
+            batch=batch,
+            rejected=rejected,
+            n=n,
+            bounds=bounds.tolist(),
+            steps=args[-1],
+            rows=runtime._q_only_rows.tolist(),
+            inputs=runtime._q_only_inputs,
+            tables=[t.clone() for t in runtime.block_tables.input_block_tables],
+            idx_mapping=runtime.idx_mapping.tolist(),
+        )
+        runtime.draft_tokens[:n, : args[-1]] = 1
+
+    runtime._run_multi_step_decode = run_multi_step_decode
+    result = run_compact(runtime, inputs)
+    assert seen["batch"] is inputs.batch and seen["rejected"] is inputs.rejected
+    assert (seen["n"], seen["steps"], seen["rows"]) == (2, 9, rows)
+    expected_inputs = (
+        inputs.hidden,
+        inputs.sampled,
+        inputs.last_sampled,
+        inputs.next_prefill,
+    )
+    assert all(a is b for a, b in zip(seen["inputs"], expected_inputs, strict=True))
+    assert seen["bounds"] == inputs.batch.seq_lens_cpu_upper_bound[rows].tolist()
+    assert runtime.draft_max_seq_len == max(seen["bounds"]) + 9
+    state_rows = inputs.batch.idx_mapping[rows].tolist()
+    assert seen["idx_mapping"] == state_rows + [-1] * 6
+    for table, saved in zip(seen["tables"], tables, strict=True):
+        torch.testing.assert_close(table[:2], saved[rows], rtol=0, atol=0)
+        assert not table[2 : inputs.batch.num_reqs].any()
+        torch.testing.assert_close(table[4:], saved[4:], rtol=0, atol=0)
+    assert result.shape == (2, 15) and torch.all(result[:, :9] == 1)
+    assert not runtime.prefill_calls and not runtime.metadata_calls
+    assert runtime._q_only_rows is None and runtime._q_only_inputs is None
 
 
 @pytest.mark.parametrize(
