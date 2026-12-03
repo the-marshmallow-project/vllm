@@ -2618,16 +2618,9 @@ class FlashInferImpl(AttentionImpl):
                     # and fp8 kv cache. So to enable prefill attention
                     # with fp8 kv cache, we can construct a mock block
                     # and mock kv cache with BF16 KV involved in the prefill.
-                    kv_cache_permute = canonicalize_singleton_dim_strides(
-                        kv_cache_permute
-                    )
-                    kv_strides = kv_cache_permute.stride()
-                    assert (
-                        kv_strides[-1] == 1
-                        and kv_strides[-2] == kv_cache_permute.shape[-1]
-                    ), (
+                    assert kv_views.inner_dims_contiguous, (
                         "KV cache inner dims (block_size, head_size) must be "
-                        f"contiguous, got strides {kv_strides}"
+                        f"contiguous, got strides {kv_cache_permute.stride()}"
                     )
                     # fp8 uses (B, H, N, 2*hs); reshape to (B, 2, H, N, hs)
                     # for the dequant kernel — zero-copy view. The dequant

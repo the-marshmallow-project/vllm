@@ -6,24 +6,30 @@ attention output, and each layer builds its KV cache views once."""
 from types import SimpleNamespace
 
 import pytest
-
-from vllm.platforms import current_platform
-
-if not current_platform.is_cuda():
-    pytest.skip("FlashInfer backend requires a CUDA platform.", allow_module_level=True)
-
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.attention import attention as attention_module
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim
-from vllm.v1.attention.backends import flashinfer as fi
 from vllm.v1.kv_cache_interface import KVCacheLayout
+from vllm.v1.worker.utils import clear_layer_kv_caches
+
+IS_CUDA = current_platform.is_cuda()
+if IS_CUDA:
+    from vllm.v1.attention.backends import flashinfer as fi
+else:
+    fi = None  # type: ignore[assignment]
+
+requires_cuda = pytest.mark.skipif(
+    not IS_CUDA,
+    reason="FlashInfer backend requires a CUDA platform.",
+)
 
 FP8 = current_platform.fp8_dtype()
-DEVICE = torch.device("cuda")
+DEVICE = torch.device("cuda" if IS_CUDA else "cpu")
 
 # Gemma 4 31B attention layers: sliding (NVFP4 KV) and full (FP8 KV).
 LAYERS = {
@@ -128,7 +134,7 @@ def _kv_cache(layer: dict, num_blocks: int, generator) -> torch.Tensor:
     return _fp8_bytes((num_blocks, heads, size, 2 * layer["head_size"]), generator)
 
 
-def _metadata(layer: dict, step: str) -> fi.FlashInferMetadata:
+def _metadata(layer: dict, step: str):
     num_decodes, decode_len, num_prefills, prefill_len = STEPS[step]
     num_decode_tokens = num_decodes * decode_len
     num_prefill_tokens = num_prefills * prefill_len
@@ -209,6 +215,7 @@ def _stub_trtllm_kernels(monkeypatch) -> dict:
     return outs
 
 
+@requires_cuda
 def test_nvfp4_layer_requests_fp8_output(monkeypatch):
     monkeypatch.setattr(fi, "_nvfp4_kv_on_fa2", lambda: False)
     nvfp4 = _make_impl(LAYERS["sliding_nvfp4"])
@@ -218,9 +225,24 @@ def test_nvfp4_layer_requests_fp8_output(monkeypatch):
     fused = _make_impl(LAYERS["sliding_nvfp4"], fuse_attn_quant=True)
     assert fused.native_output_dtype is None
     assert fused._nvfp4_fp8_out is not None
+    # DCP needs the BF16 scratch-copy fallback.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "vllm.distributed.parallel_state.get_dcp_world_size_and_rank",
+            lambda *_, **__: (2, 0),
+        )
+        dcp = _make_impl(LAYERS["sliding_nvfp4"])
+        assert dcp.native_output_dtype is None
+        assert dcp._nvfp4_fp8_out is not None
+    # FA2 NVFP4 KV does not set nvfp4_trtllm or native_output_dtype.
+    monkeypatch.setattr(fi, "_nvfp4_kv_on_fa2", lambda: True)
+    fa2 = _make_impl(LAYERS["sliding_nvfp4"])
+    assert fa2.native_output_dtype is None
+    assert fa2._nvfp4_fp8_out is None
     assert _make_impl(LAYERS["full_fp8"]).native_output_dtype is None
 
 
+@requires_cuda
 @pytest.mark.parametrize("output_dtype", [FP8, torch.bfloat16])
 def test_nvfp4_kernels_write_into_fp8_output(monkeypatch, output_dtype):
     """With an FP8 output both kernels write into its slices and nothing is
@@ -246,6 +268,7 @@ def test_nvfp4_kernels_write_into_fp8_output(monkeypatch, output_dtype):
         assert outs["decode"].dtype == outs["prefill"].dtype == FP8
 
 
+@requires_cuda
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.BLHNC])
 @pytest.mark.parametrize("layer_name", list(LAYERS))
 def test_kv_cache_views_are_built_once_per_cache(monkeypatch, layer_name, layout):
@@ -321,8 +344,28 @@ def test_attention_layer_casts_native_output():
     assert torch.equal(out, torch.ones_like(out))
 
 
+def test_clear_layer_kv_caches_drops_cached_views():
+    """clear_layer_kv_caches releases _kv_cache_views on direct and composite impls."""
+    sentinel = object()
+    direct_impl = SimpleNamespace(_kv_cache_views=sentinel)
+    direct_layer = SimpleNamespace(kv_cache=[torch.empty(4)], impl=direct_impl)
+
+    inner_a = SimpleNamespace(_kv_cache_views=sentinel)
+    inner_b = SimpleNamespace(_kv_cache_views=sentinel)
+    composite_impl = SimpleNamespace(get_impl_variants=lambda: (inner_a, inner_b))
+    composite_layer = SimpleNamespace(kv_cache=torch.empty(4), impl=composite_impl)
+
+    clear_layer_kv_caches([direct_layer, composite_layer])
+
+    assert direct_impl._kv_cache_views is None
+    assert inner_a._kv_cache_views is None
+    assert inner_b._kv_cache_views is None
+    assert direct_layer.kv_cache == []
+    assert composite_layer.kv_cache.numel() == 0
+
+
 requires_sm100 = pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100),
+    not (IS_CUDA and current_platform.is_device_capability_family(100)),
     reason="trtllm-gen kernels need SM100.",
 )
 
