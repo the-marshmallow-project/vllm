@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+
 import torch
 from torch.nn import Module
 
@@ -250,8 +252,10 @@ class Nvfp4LoadedLinearMethod(LinearMethodBase):
 
     def __init__(self, input_amax: float) -> None:
         super().__init__()
-        if not input_amax > 0:
-            raise ValueError(f"input_amax must be positive, got {input_amax}.")
+        if not math.isfinite(input_amax) or input_amax <= 0:
+            raise ValueError(
+                f"input_amax must be positive and finite, got {input_amax}."
+            )
         self.input_amax = input_amax
         self.kernel: NvFp4LinearKernel | None = None
 
@@ -320,10 +324,18 @@ def quantize_loaded_linear_nvfp4(layer: LinearBase, input_amax: float) -> None:
             f"linear layer, got {type(layer.quant_method).__name__} for "
             f"{getattr(layer, 'prefix', type(layer).__name__)}."
         )
+    if weight.ndim != 2 or weight.shape[1] % 16 != 0:
+        raise ValueError(
+            f"NVFP4 quantization after loading needs a 2-D weight with K "
+            f"divisible by 16, got shape {tuple(weight.shape)} for "
+            f"{getattr(layer, 'prefix', type(layer).__name__)}."
+        )
     method = Nvfp4LoadedLinearMethod(input_amax)
     method.process_weights_after_loading(layer)
     layer.quant_method = method
     for param in layer.parameters(recurse=False):
         if hasattr(param, "weight_loader"):
             del param.weight_loader
-    get_layerwise_info(layer).reset()
+    info = get_layerwise_info(layer)
+    info.restore_metadata = ({}, {})
+    info.reset()

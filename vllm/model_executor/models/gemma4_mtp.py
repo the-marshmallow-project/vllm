@@ -575,7 +575,10 @@ class Gemma4MTP(nn.Module):
         """
         if quantization != "nvfp4":
             raise ValueError(f"Unknown draft body quantization {quantization!r}.")
-        if not current_platform.is_device_capability_family(100):
+        if not (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(100)
+        ):
             raise ValueError("draft_body_quantization='nvfp4' needs an SM100 GPU.")
         linears = self.body_linears()
         for linear in linears.values():

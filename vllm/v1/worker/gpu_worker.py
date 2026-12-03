@@ -1680,8 +1680,11 @@ class Worker(WorkerBase):
                 f"{type(self.weight_transfer_engine).__name__} does not support "
                 "draft model weight updates."
             )
-        spec = self.speculative_config
-        if is_draft and spec is not None and spec.draft_body_quantization is not None:
+        if (
+            is_draft
+            and (spec := self.vllm_config.speculative_config) is not None
+            and spec.draft_body_quantization is not None
+        ):
             # The quantized layers no longer take checkpoint weights.
             raise RuntimeError(
                 "Draft model weight updates do not support draft_body_quantization."
