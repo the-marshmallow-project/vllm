@@ -263,7 +263,22 @@ def _one_cta_lookup(
     )
 
 
-EDGE_LENGTHS = [0, 1, 2, 7, 8, 9, 1023, 1024, 1025, 4096, 22000, 65536]
+EDGE_LENGTHS = [
+    0,
+    1,
+    2,
+    7,
+    8,
+    9,
+    1023,
+    1024,
+    1025,
+    4096,
+    22000,
+    32768,
+    32769,
+    65536,
+]
 ROW_LEN = 65536 + 64
 
 
@@ -486,3 +501,113 @@ def test_prompt_lookup_allocates_nothing_with_scratch():
     prompt_lookup(*args, m, 1, 8, scratch=scratch)
     torch.cuda.synchronize()
     assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+
+
+def test_prompt_lookup_deterministic_cross_slice_tie_and_all_skipped():
+    """Equal-length matches in distinct slices break ties to the latest slice,
+    and an all-skipped batch leaves scratch, extended, and stats untouched."""
+    m, k, min_n, max_n = 4, 15, 1, 8
+    length = 32769  # chunk=2048, num_slices=17 with a 1-token final slice
+    tokens = torch.full((2, ROW_LEN), 3, dtype=torch.int32, device="cuda")
+    total = torch.tensor([length, 0], dtype=torch.int32, device="cuda")
+    draft = torch.full((1, k), 9, dtype=torch.int64, device="cuda")
+    draft[0, :m] = torch.tensor([41, 42, 43, 44], dtype=torch.int64, device="cuda")
+    # Tail of prompt + draft is [37, 38, 39, 40, 41, 42, 43, 44].
+    tail = torch.tensor(
+        [37, 38, 39, 40, 41, 42, 43, 44], dtype=torch.int32, device="cuda"
+    )
+    tokens[0, length - 4 : length] = tail[:4]
+    # Plant two identical max_n matches in distinct slices (slice 1 vs slice 5)
+    # with distinct continuations; the later slice must win.
+    early_end = 2048 + 100
+    late_end = 5 * 2048 + 200
+    tokens[0, early_end - max_n : early_end] = tail
+    tokens[0, early_end : early_end + (k - m)] = 100
+    tokens[0, late_end - max_n : late_end] = tail
+    tokens[0, late_end : late_end + (k - m)] = 200
+
+    idx = torch.tensor([0], dtype=torch.int32, device="cuda")
+    flags = torch.zeros(2, dtype=torch.int32, device="cuda")
+    sampled = torch.tensor([k + 1], dtype=torch.int32, device="cuda")
+    rejected = torch.tensor([0], dtype=torch.int32, device="cuda")
+    scratch = new_lookup_scratch(2, torch.device("cuda"))
+    got = _run(
+        prompt_lookup,
+        (tokens, total, idx, draft),
+        flags,
+        sampled,
+        rejected,
+        m,
+        min_n,
+        max_n,
+        scratch=scratch,
+    )
+    expected = _run(
+        _one_cta_lookup,
+        (tokens, total, idx, draft),
+        flags,
+        sampled,
+        rejected,
+        m,
+        min_n,
+        max_n,
+    )
+    for a, b in zip(got, expected):
+        assert torch.equal(a, b)
+    assert got[0][0, m:].eq(200).all()
+    assert scratch[:, 0].eq(-1).all() and scratch[:, 1].eq(0).all()
+
+    # All-skipped batch: pads with last MTP token and leaves state untouched.
+    all_skipped = torch.tensor([-1, -1], dtype=torch.int32, device="cuda")
+    skip_draft = torch.arange(2 * k, dtype=torch.int64, device="cuda").view(2, k)
+    skip_flags = torch.tensor([1, 0], dtype=torch.int32, device="cuda")
+    skip_sampled = torch.tensor([k + 1, k + 1], dtype=torch.int32, device="cuda")
+    skip_rejected = torch.zeros(2, dtype=torch.int32, device="cuda")
+    got_skip = _run(
+        prompt_lookup,
+        (tokens, total, all_skipped, skip_draft),
+        skip_flags,
+        skip_sampled,
+        skip_rejected,
+        m,
+        min_n,
+        max_n,
+        scratch=scratch,
+    )
+    expected_skip = _run(
+        _one_cta_lookup,
+        (tokens, total, all_skipped, skip_draft),
+        skip_flags,
+        skip_sampled,
+        skip_rejected,
+        m,
+        min_n,
+        max_n,
+    )
+    for a, b in zip(got_skip, expected_skip):
+        assert torch.equal(a, b)
+    assert torch.equal(got_skip[1], skip_flags)
+    assert got_skip[2].eq(0).all()
+    assert scratch[:, 0].eq(-1).all() and scratch[:, 1].eq(0).all()
+
+
+def test_prompt_lookup_rejects_invalid_scratch():
+    tokens = torch.zeros((2, 32), dtype=torch.int32, device="cuda")
+    total = torch.zeros(2, dtype=torch.int32, device="cuda")
+    idx = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    draft = torch.zeros((2, 15), dtype=torch.int64, device="cuda")
+    out = torch.zeros_like(draft)
+    extended = torch.zeros(2, dtype=torch.int32, device="cuda")
+    sampled = torch.ones(2, dtype=torch.int32, device="cuda")
+    stats = torch.zeros(len(STATS), dtype=torch.int64, device="cuda")
+    args = (tokens, total, idx, draft, out, extended, sampled, sampled, stats, 9, 1, 8)
+    bad_scratches = [
+        new_lookup_scratch(1, torch.device("cuda")),  # too few rows
+        torch.zeros((2, 3), dtype=torch.int64, device="cuda"),  # wrong cols
+        torch.zeros((2, 2), dtype=torch.int32, device="cuda"),  # wrong dtype
+        new_lookup_scratch(4, torch.device("cuda"))[::2],  # non-contiguous
+        new_lookup_scratch(2, torch.device("cpu")),  # wrong device
+    ]
+    for bad in bad_scratches:
+        with pytest.raises(AssertionError):
+            prompt_lookup(*args, scratch=bad)

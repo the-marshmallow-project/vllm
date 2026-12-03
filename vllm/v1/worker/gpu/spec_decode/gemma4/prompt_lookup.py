@@ -130,11 +130,11 @@ def _prompt_lookup_kernel(
     # writes the draft and returns the scratch to its initial state.
     best_ptr = scratch_ptr + 2 * batch
     arrivals_ptr = best_ptr + 1
-    tl.atomic_max(best_ptr, best, mask=best >= 0)
-    if tl.atomic_add(arrivals_ptr, 1) != num_slices - 1:
+    tl.atomic_max(best_ptr, best, mask=best >= 0, sem="acq_rel", scope="gpu")
+    if tl.atomic_add(arrivals_ptr, 1, sem="acq_rel", scope="gpu") != num_slices - 1:
         return
-    best = tl.atomic_xchg(best_ptr, -1)
-    tl.atomic_xchg(arrivals_ptr, 0)
+    best = tl.atomic_xchg(best_ptr, -1, sem="acq_rel", scope="gpu")
+    tl.atomic_xchg(arrivals_ptr, 0, sem="acq_rel", scope="gpu")
 
     # Account for the draft just verified: a step that verified all K slots
     # sampled its accepted tokens plus one and rejected the rest.
@@ -218,7 +218,14 @@ def prompt_lookup(
         return
     if scratch is None:
         scratch = new_lookup_scratch(num_reqs, draft.device)
-    assert scratch.shape[0] >= num_reqs
+    assert (
+        scratch.ndim == 2
+        and scratch.shape[0] >= num_reqs
+        and scratch.shape[1] == 2
+        and scratch.dtype == torch.int64
+        and scratch.is_contiguous()
+        and scratch.device == draft.device
+    )
     _prompt_lookup_kernel[(num_reqs, LOOKUP_SPLITS)](
         token_ids,
         token_ids.stride(0),
