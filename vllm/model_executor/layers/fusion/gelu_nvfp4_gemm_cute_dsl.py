@@ -1263,11 +1263,33 @@ def warmup_gelu_nvfp4_gemm(device_index: int = 0) -> None:
     if not is_fused_gate_up_gelu_nvfp4_supported():
         return
     for tiler, cluster, l2 in (
+        ((128, 128), (1, 4), "b_ef"),
         ((128, 128), (1, 1), "b_ef"),
         ((256, 128), (2, 1), "b_ef"),
+        ((128, 128), (1, 2), "ab_el"),
         ((256, 128), (2, 1), "ab_el"),
     ):
         _get_compiled_gelu_nvfp4_gemm(tiler, cluster, l2, device_index)
+
+
+# Row ranges of the default tile and cluster, from B200 sweeps over Gemma 4
+# 31B's gate_up shape (every config gives the same output bits): up to 48 rows
+# cluster (1, 4) is 16-20% faster than (1, 1), and over 257-384 rows (three
+# 128-row tiles) (128, 128) tiles with cluster (1, 2) are 8-9% faster than
+# (256, 128) tiles.
+_CLUSTER_1X4_MAX_ROWS = 48
+_CLUSTER_1X2_MAX_ROWS = 384
+
+
+def _default_gelu_nvfp4_config(m: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    """`(mma_tiler_mn, cluster_shape_mn)` for `m` rows."""
+    if m <= _CLUSTER_1X4_MAX_ROWS:
+        return (128, 128), (1, 4)
+    if m < 256:
+        return (128, 128), (1, 1)
+    if 256 < m <= _CLUSTER_1X2_MAX_ROWS:
+        return (128, 128), (1, 2)
+    return (256, 128), (2, 1)
 
 
 def _launch_gelu_nvfp4_gemm_into(
@@ -1290,12 +1312,7 @@ def _launch_gelu_nvfp4_gemm_into(
     assert two_d % 128 == 0 and real_k % 128 == 0
 
     if mma_tiler_mn is None or cluster_shape_mn is None:
-        if m >= 256:
-            mma_tiler_mn = (256, 128)
-            cluster_shape_mn = (2, 1)
-        else:
-            mma_tiler_mn = (128, 128)
-            cluster_shape_mn = (1, 1)
+        mma_tiler_mn, cluster_shape_mn = _default_gelu_nvfp4_config(m)
 
     l2_policy = "b_ef" if m <= 256 else "ab_el"
     compiled = _get_compiled_gelu_nvfp4_gemm(
