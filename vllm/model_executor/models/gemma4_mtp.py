@@ -185,6 +185,7 @@ class Gemma4MTPAttention(nn.Module):
         quant_config: QuantizationConfig | None = None,
         attn_logits_soft_cap: float | None = None,
         prefix: str = "",
+        is_kv_shared_layer: bool = True,
     ) -> None:
         super().__init__()
         self.config = config
@@ -238,7 +239,7 @@ class Gemma4MTPAttention(nn.Module):
 
         # kv_sharing_target_layer_name is set after model construction
         # by Gemma4Speculator._setup_gemma4_kv_sharing().
-        self.is_kv_shared_layer = True
+        self.is_kv_shared_layer = is_kv_shared_layer
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -255,21 +256,30 @@ class Gemma4MTPAttention(nn.Module):
         # single-store row: q goes in P_K order and the output comes back in
         # P_V order, which o_proj's input columns absorb at load.
         self.k_eq_v_single_store = (
-            envs.VLLM_GEMMA4_K_EQ_V_SINGLE_STORE and not self.is_sliding
+            envs.VLLM_GEMMA4_K_EQ_V_SINGLE_STORE
+            and self.is_kv_shared_layer
+            and not self.is_sliding
         )
         self._q_spans_k: tuple[tuple[int, int], ...] = ()
         if self.k_eq_v_single_store:
             check_k_eq_v_single_store_layout()
             rope_angles = getattr(self.rotary_emb, "rope_angles", self.head_dim // 2)
-            if (
-                self.head_dim != K_EQ_V_SINGLE_STORE_HEAD_DIM
-                or rope_angles != K_EQ_V_SINGLE_STORE_ROPE_ANGLES
-            ):
+            missing = []
+            if self.head_dim != K_EQ_V_SINGLE_STORE_HEAD_DIM:
+                missing.append(f"head_dim {K_EQ_V_SINGLE_STORE_HEAD_DIM}")
+            if rope_angles != K_EQ_V_SINGLE_STORE_ROPE_ANGLES:
+                missing.append(f"{2 * K_EQ_V_SINGLE_STORE_ROPE_ANGLES} rotated dims")
+            if self.attn.kv_cache_dtype not in ("fp8", "fp8_e4m3"):
+                missing.append("an FP8 E4M3 KV cache")
+            if self.attn.attn_backend.get_name() != "FLASHINFER":
+                missing.append("the FlashInfer attention backend")
+            if not getattr(self.attn.impl, "supports_quant_query_input", False):
+                missing.append("FP8 query quantization with TRTLLM FlashInfer")
+            if missing:
                 raise ValueError(
-                    f"VLLM_GEMMA4_K_EQ_V_SINGLE_STORE on {prefix} needs head_dim "
-                    f"{K_EQ_V_SINGLE_STORE_HEAD_DIM} with "
-                    f"{2 * K_EQ_V_SINGLE_STORE_ROPE_ANGLES} rotated dims, got "
-                    f"{self.head_dim} and {2 * rope_angles}."
+                    f"VLLM_GEMMA4_K_EQ_V_SINGLE_STORE on {prefix} needs "
+                    + ", ".join(missing)
+                    + "."
                 )
             self.attn.k_eq_v_row_bytes = self.head_dim + 2 * rope_angles
             _, self._q_spans_k = k_eq_v_single_store_spans(self.head_dim, rope_angles)

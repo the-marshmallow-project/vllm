@@ -2494,6 +2494,10 @@ class FlashInferImpl(AttentionImpl):
             )
 
             if not prefill_use_trtllm:
+                if getattr(layer, "k_eq_v_row_bytes", None) is not None:
+                    raise NotImplementedError(
+                        "K == V single-store layers require TRTLLM FlashInfer prefill."
+                    )
                 assert isinstance(attn_metadata.prefill, FIPrefill)
                 prefill_wrapper = attn_metadata.prefill.wrapper
                 assert prefill_wrapper is not None
@@ -2708,6 +2712,10 @@ class FlashInferImpl(AttentionImpl):
             )
 
             if not decode_with_flashinfer_trtllm_api:
+                if getattr(layer, "k_eq_v_row_bytes", None) is not None:
+                    raise NotImplementedError(
+                        "K == V single-store layers require TRTLLM FlashInfer decode."
+                    )
                 assert isinstance(attn_metadata.decode, FIDecode)
                 decode_wrapper = attn_metadata.decode.wrapper
                 assert decode_wrapper is not None

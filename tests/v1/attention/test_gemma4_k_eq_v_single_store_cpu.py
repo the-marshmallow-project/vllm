@@ -191,6 +191,70 @@ def test_flashinfer_refuses_kv_cache_update():
         )
 
 
+def test_flashinfer_refuses_non_trtllm_paths():
+    impl_cls, impl = _flashinfer_impl()
+    view, _ = _full_layer_view()
+    layer = SimpleNamespace(
+        k_eq_v_row_bytes=ROW,
+        _q_scale=torch.tensor(1.0),
+        _q_scale_float=1.0,
+        _k_scale_float=1.0,
+        _v_scale_float=1.0,
+        _o_scale_float=None,
+    )
+    impl.bmm1_scale = 1.0
+    impl.bmm2_scale = 1.0
+    impl.o_sf_scale = None
+    impl.scale = 1.0
+    impl.sliding_window = (-1, -1)
+    impl.dcp_world_size = 1
+    impl.is_kvcache_nvfp4 = False
+    impl.nvfp4_trtllm = False
+    impl.logits_soft_cap = 0.0
+    impl.alibi_slopes = None
+    impl.sinks = None
+    impl.q_data_type = torch.bfloat16
+    impl.kv_cache_dtype = "fp8"
+    impl.maybe_quant_query = lambda q, dtype, scale: q
+    impl._get_kv_cache_views = lambda kv_cache, layout, row_bytes=None: (
+        impl_cls._get_kv_cache_views(impl, kv_cache, layout, row_bytes)
+    )
+    query = torch.zeros(1, 32, HEAD_DIM, dtype=torch.bfloat16)
+    output = torch.zeros_like(query)
+
+    prefill_meta = SimpleNamespace(
+        num_actual_tokens=1,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_prefills=1,
+        num_prefill_tokens=1,
+        kv_cache_layout=KVCacheLayout.BLHNC,
+        prefill=SimpleNamespace(wrapper=SimpleNamespace()),
+        decode=None,
+        q_data_type_prefill=torch.bfloat16,
+        q_data_type_decode=torch.bfloat16,
+        causal=True,
+    )
+    with pytest.raises(NotImplementedError, match="TRTLLM FlashInfer prefill"):
+        impl_cls.forward(impl, layer, query, None, None, view, prefill_meta, output)
+
+    decode_meta = SimpleNamespace(
+        num_actual_tokens=1,
+        num_decodes=1,
+        num_decode_tokens=1,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        kv_cache_layout=KVCacheLayout.BLHNC,
+        prefill=None,
+        decode=SimpleNamespace(wrapper=SimpleNamespace()),
+        q_data_type_prefill=torch.bfloat16,
+        q_data_type_decode=torch.bfloat16,
+        causal=True,
+    )
+    with pytest.raises(NotImplementedError, match="TRTLLM FlashInfer decode"):
+        impl_cls.forward(impl, layer, query, None, None, view, decode_meta, output)
+
+
 def test_spans():
     assert P_V == ((0, 64), (256, 320), (64, 256), (320, 512))
     assert P_K == ((64, 256), (320, 512), (0, 64), (256, 320))
@@ -315,6 +379,18 @@ def test_o_proj_refuses_input_dim_scales():
     o_proj.weight.packed_dim = 1
     with pytest.raises(NotImplementedError, match="packed"):
         permute_o_proj_inputs_on_load(o_proj, HEAD_DIM, ROPE_ANGLES)
+    o_proj = _FakeRowLinear(4, 6, 1, 0, torch.bfloat16)
+    o_proj.quant_method = SimpleNamespace(uses_meta_device=True)
+    with pytest.raises(NotImplementedError, match="online quantization"):
+        permute_o_proj_inputs_on_load(o_proj, HEAD_DIM, ROPE_ANGLES)
+    o_proj = _FakeRowLinear(4, 6, 1, 0, torch.bfloat16)
+
+    def online_process_loader(param, loaded):
+        pass
+
+    o_proj.weight.weight_loader = online_process_loader
+    with pytest.raises(NotImplementedError, match="online quantization"):
+        permute_o_proj_inputs_on_load(o_proj, HEAD_DIM, ROPE_ANGLES)
 
 
 @pytest.mark.parametrize("layout", [None, "LBHNC", "LBNHC", "BLNHC"])
@@ -336,6 +412,7 @@ def _attn(k_scale: float = 1.0, v_scale: float = 1.0):
         _k_scale_float=k_scale,
         _k_scale_cpu=torch.tensor(k_scale),
         _v_scale_float=v_scale,
+        impl=SimpleNamespace(bmm1_scale=0.123),
     )
 
 
@@ -347,10 +424,22 @@ def test_fold_k_norm_into_k_scale():
     assert g == float(torch.tensor(0.0601, dtype=torch.bfloat16))
     assert attn._k_scale_float == g and attn._k_scale.item() == pytest.approx(g)
     assert attn._k_scale_cpu.item() == pytest.approx(g)
-    # A second fold (reload) keeps g.
-    fold_k_norm_into_k_scale(
-        attn, torch.full((HEAD_DIM,), g, dtype=torch.bfloat16), False
+    assert attn.impl.bmm1_scale is None
+    # Reload with the same or a changed k_norm value updates k_scale and clears
+    # cached bmm1_scale.
+    attn.impl.bmm1_scale = 0.456
+    g2 = fold_k_norm_into_k_scale(
+        attn, torch.full((HEAD_DIM,), 0.08, dtype=torch.bfloat16), False
     )
+    assert g2 == float(torch.tensor(0.08, dtype=torch.bfloat16))
+    assert attn._k_scale_float == g2 and attn._k_scale.item() == pytest.approx(g2)
+    assert attn.impl.bmm1_scale is None
+
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite"):
+            fold_k_norm_into_k_scale(
+                _attn(), torch.full((HEAD_DIM,), bad, dtype=torch.bfloat16), False
+            )
 
     w = torch.full((HEAD_DIM,), 0.0625, dtype=torch.bfloat16)
     w[17] = 0.0654
@@ -376,6 +465,8 @@ def _attention_stub(**overrides):
         head_dim=HEAD_DIM,
         _rope_angles=ROPE_ANGLES,
         _use_fused_qkv=True,
+        _q_out_fp8=True,
+        o_proj=_FakeRowLinear(4, 6, 1, 0, torch.bfloat16),
         attn=SimpleNamespace(
             kv_cache_dtype="fp8",
             attn_backend=SimpleNamespace(get_name=lambda: "FLASHINFER"),
@@ -388,11 +479,20 @@ def _attention_stub(**overrides):
 
 
 def test_init_guard_lists_what_is_missing(monkeypatch):
+    from vllm.model_executor.models import gemma4 as gemma4_mod
+
     monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "BLHNC")
+    cfg = SimpleNamespace(
+        load_config=SimpleNamespace(load_format="sharded_state"),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2),
+        lora_config=SimpleNamespace(),
+    )
+    monkeypatch.setattr(gemma4_mod, "get_current_vllm_config", lambda: cfg)
     stub = _attention_stub(
         is_k_eq_v=False,
         _rope_angles=128,
         _use_fused_qkv=False,
+        _q_out_fp8=False,
         attn=SimpleNamespace(
             kv_cache_dtype="nvfp4",
             attn_backend=SimpleNamespace(get_name=lambda: "TRITON_ATTN"),
@@ -406,6 +506,10 @@ def test_init_guard_lists_what_is_missing(monkeypatch):
         "FP8 E4M3",
         "FlashInfer",
         "fused QKV kernel",
+        "FP8 query quantization",
+        "decode_context_parallel_size == 1",
+        "LoRA disabled",
+        "sharded_state",
     ):
         assert missing in str(err.value)
 
@@ -414,6 +518,73 @@ def test_init_guard_lists_what_is_missing(monkeypatch):
         Gemma4Attention._init_k_eq_v_single_store(
             _attention_stub(), "model.layers.5.self_attn"
         )
+
+    # Missing CUDA launcher symbol fails at init, not on the first forward.
+    monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "BLHNC")
+    ok_cfg = SimpleNamespace(
+        load_config=SimpleNamespace(load_format="auto"),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        lora_config=None,
+    )
+    monkeypatch.setattr(gemma4_mod, "get_current_vllm_config", lambda: ok_cfg)
+
+    def missing_symbol():
+        raise RuntimeError("missing single-store symbol")
+
+    monkeypatch.setattr(gemma4_mod, "_load_qkv_single_store_launcher", missing_symbol)
+    with pytest.raises(RuntimeError, match="single-store symbol"):
+        Gemma4Attention._init_k_eq_v_single_store(
+            _attention_stub(), "model.layers.5.self_attn"
+        )
+
+
+def test_speculator_kv_sharing_checks_row_bytes():
+    from vllm.v1.worker.gpu.spec_decode.gemma4.speculator import Gemma4Speculator
+
+    target_name = "model.layers.0.self_attn.attn"
+    draft_attn = SimpleNamespace(
+        kv_sharing_target_layer_name=None,
+        k_eq_v_row_bytes=ROW,
+        _k_scale=torch.tensor(1.0),
+        _v_scale=torch.tensor(1.0),
+        _k_scale_float=1.0,
+        _v_scale_float=1.0,
+        _k_scale_cpu=torch.tensor(1.0),
+        _v_scale_cpu=torch.tensor(1.0),
+    )
+    target_attn = SimpleNamespace(
+        k_eq_v_row_bytes=None,
+        _k_scale=torch.tensor(1.0),
+        _v_scale=torch.tensor(1.0),
+        _k_scale_float=1.0,
+        _v_scale_float=1.0,
+        _k_scale_cpu=torch.tensor(1.0),
+        _v_scale_cpu=torch.tensor(1.0),
+    )
+    text_cfg = SimpleNamespace(
+        layer_types=["full_attention"],
+        num_hidden_layers=1,
+        num_kv_shared_layers=0,
+    )
+    hf_cfg = SimpleNamespace(get_text_config=lambda: text_cfg)
+    model = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[SimpleNamespace(self_attn=SimpleNamespace(attn=draft_attn))]
+        )
+    )
+    spec = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=hf_cfg)
+        ),
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=hf_cfg),
+            compilation_config=SimpleNamespace(
+                static_forward_context={target_name: target_attn}
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="k_eq_v_row_bytes"):
+        Gemma4Speculator._setup_gemma4_kv_sharing(spec, model, [target_name])
 
 
 def test_unfused_fallback_refused():
