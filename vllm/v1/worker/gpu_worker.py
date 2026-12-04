@@ -1913,6 +1913,50 @@ class Worker(WorkerBase):
             speculator.draft_row_skip = enabled
         return self.get_draft_row_skip()
 
+    def _h512_2cta_prefill_impls(self) -> list[Any]:
+        layers = self.vllm_config.compilation_config.static_forward_context.values()
+        impls = (getattr(layer, "impl", None) for layer in layers)
+        return [impl for impl in impls if getattr(impl, "h512_2cta_prefill", False)]
+
+    def get_h512_2cta_prefill(self) -> dict[str, Any]:
+        """Whether Gemma 4's full-attention prefill runs on the 2-CTA FP8
+        kernel (`VLLM_GEMMA4_H512_2CTA_PREFILL`), in dev mode only.
+
+        `supported` says whether any attention layer can run it.
+        `applies_from_recorder_step` is the flight recorder's `step` from which
+        a switch made now applies.
+        """
+        if not envs.VLLM_SERVER_DEV_MODE:
+            raise RuntimeError("get_h512_2cta_prefill requires VLLM_SERVER_DEV_MODE=1")
+        from vllm.v1.attention.ops import gemma4_h512_prefill
+
+        recorder = flight_recorder.get()
+        return {
+            "enabled": gemma4_h512_prefill.is_enabled(),
+            "supported": bool(self._h512_2cta_prefill_impls()),
+            "applies_from_recorder_step": (
+                recorder.next_step if recorder is not None else None
+            ),
+        }
+
+    def set_h512_2cta_prefill(self, enabled: bool) -> dict[str, Any]:
+        """Switch Gemma 4's full-attention prefill to the 2-CTA FP8 kernel
+        (`VLLM_GEMMA4_H512_2CTA_PREFILL`), in dev mode only. The kernel is
+        compiled or loaded before the switch, outside any forward."""
+        if not envs.VLLM_SERVER_DEV_MODE:
+            raise RuntimeError("set_h512_2cta_prefill requires VLLM_SERVER_DEV_MODE=1")
+        if not isinstance(enabled, bool):
+            raise ValueError(f"enabled must be a bool, got {type(enabled).__name__}")
+        from vllm.v1.attention.ops import gemma4_h512_prefill
+
+        if enabled:
+            for heads in {
+                (i.num_heads, i.num_kv_heads) for i in self._h512_2cta_prefill_impls()
+            }:
+                gemma4_h512_prefill.warmup(self.device, *heads)
+        gemma4_h512_prefill.set_enabled(enabled)
+        return self.get_h512_2cta_prefill()
+
     def flight_profile_python(
         self, seconds: float, rate: int = 50
     ) -> dict[str, Any] | None:

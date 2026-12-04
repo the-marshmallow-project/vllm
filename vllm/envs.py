@@ -179,6 +179,7 @@ if TYPE_CHECKING:
     VLLM_FLIGHT_RECORDER_DIR: str = "/tmp/vllm-flight"
     VLLM_GEMMA4_LAST_LAYER_SKIP: bool = False
     VLLM_GEMMA4_DRAFT_ROW_SKIP: bool = False
+    VLLM_GEMMA4_H512_2CTA_PREFILL: bool = False
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
     VLLM_MLA_DISABLE: bool = False
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
@@ -1580,6 +1581,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GEMMA4_DRAFT_ROW_SKIP": lambda: bool(
         int(os.getenv("VLLM_GEMMA4_DRAFT_ROW_SKIP", "0"))
     ),
+    # If set, FlashInfer runs Gemma 4's full-attention prefill (FP8 query and
+    # KV cache, 512-dim heads, 32-token HND pages, BF16 output) with a 2-CTA
+    # CuTe DSL kernel on SM100 instead of trtllm-gen. The dev-mode worker
+    # method `set_h512_2cta_prefill` switches it at runtime.
+    "VLLM_GEMMA4_H512_2CTA_PREFILL": lambda: bool(
+        int(os.getenv("VLLM_GEMMA4_H512_2CTA_PREFILL", "0"))
+    ),
     # Controls the maximum number of requests to handle in a
     # single asyncio task when processing per-token outputs in the
     # V1 AsyncLLM interface. It is applicable when handling a high
@@ -2542,6 +2550,9 @@ def compile_factors() -> dict[str, object]:
         "VLLM_CONFIG_ROOT",
         "LD_LIBRARY_PATH",
         "VLLM_SERVER_DEV_MODE",
+        # Picks a kernel inside the attention op, which compiled graphs call
+        # opaquely; the dev-mode switch changes it at runtime anyway.
+        "VLLM_GEMMA4_H512_2CTA_PREFILL",
         "VLLM_DP_MASTER_IP",
         "VLLM_DP_MASTER_PORT",
         "VLLM_NIXL_SIDE_CHANNEL_HOST",
