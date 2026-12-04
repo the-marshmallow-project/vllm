@@ -25,6 +25,7 @@ from typing import Literal
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import (
@@ -55,7 +56,16 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.spec_decode.gemma4.config import Gemma4MTPSpeculatorConfig
 
-from .gemma4 import Gemma4MLP, _get_text_config
+from .gemma4 import (
+    K_EQ_V_SINGLE_STORE_HEAD_DIM,
+    K_EQ_V_SINGLE_STORE_ROPE_ANGLES,
+    Gemma4MLP,
+    _get_text_config,
+    check_k_eq_v_single_store_layout,
+    k_eq_v_single_store_spans,
+    permute_head_dims,
+    permute_o_proj_inputs_on_load,
+)
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -241,6 +251,30 @@ class Gemma4MTPAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
+        # The full-attention draft layer reads a target k_eq_v layer's K == V
+        # single-store row: q goes in P_K order and the output comes back in
+        # P_V order, which o_proj's input columns absorb at load.
+        self.k_eq_v_single_store = (
+            envs.VLLM_GEMMA4_K_EQ_V_SINGLE_STORE and not self.is_sliding
+        )
+        self._q_spans_k: tuple[tuple[int, int], ...] = ()
+        if self.k_eq_v_single_store:
+            check_k_eq_v_single_store_layout()
+            rope_angles = getattr(self.rotary_emb, "rope_angles", self.head_dim // 2)
+            if (
+                self.head_dim != K_EQ_V_SINGLE_STORE_HEAD_DIM
+                or rope_angles != K_EQ_V_SINGLE_STORE_ROPE_ANGLES
+            ):
+                raise ValueError(
+                    f"VLLM_GEMMA4_K_EQ_V_SINGLE_STORE on {prefix} needs head_dim "
+                    f"{K_EQ_V_SINGLE_STORE_HEAD_DIM} with "
+                    f"{2 * K_EQ_V_SINGLE_STORE_ROPE_ANGLES} rotated dims, got "
+                    f"{self.head_dim} and {2 * rope_angles}."
+                )
+            self.attn.k_eq_v_row_bytes = self.head_dim + 2 * rope_angles
+            _, self._q_spans_k = k_eq_v_single_store_spans(self.head_dim, rope_angles)
+            permute_o_proj_inputs_on_load(self.o_proj, self.head_dim, rope_angles)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -254,6 +288,8 @@ class Gemma4MTPAttention(nn.Module):
         q = q.flatten(-2, -1)
 
         q, _ = self.rotary_emb(positions, q, None)
+        if self.k_eq_v_single_store:
+            q = permute_head_dims(q, self.head_dim, self._q_spans_k)
 
         # Attention reads K/V from the target's cache via KV sharing.
         attn_output = self.attn(q, None, None)
