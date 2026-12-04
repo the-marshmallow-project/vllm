@@ -196,9 +196,10 @@ def _poison_tails(p, byte_values=(0x7F, 0xFF)):
     return used
 
 
-def test_unused_last_page_slots_cannot_poison_rows(monkeypatch):
+@pytest.mark.parametrize("layout", ["kv1024", "kv640"])
+def test_unused_last_page_slots_cannot_poison_rows(monkeypatch, layout):
     q_lens, kv_lens = [150, 20, 33, 64], [300, 70, 33, 4000]
-    p = make_problem(q_lens, kv_lens, seed=21)
+    p = make_problem(q_lens, kv_lens, layout=layout, seed=21)
     ref = ref_attn(p)
     _poison_tails(p)
     before = p["kv"].view(torch.uint8).clone()
@@ -208,7 +209,7 @@ def test_unused_last_page_slots_cannot_poison_rows(monkeypatch):
         mp.setattr(h512, "zero_last_page_tail", lambda *args: None)
         unguarded_nan = int(ours(p).isnan().sum())
     print(
-        f"NaN outputs with poisoned tails: trtllm-gen {trt_nan}, "
+        f"[{layout}] NaN outputs with poisoned tails: trtllm-gen {trt_nan}, "
         f"unguarded {unguarded_nan}"
     )
 
@@ -345,7 +346,9 @@ def test_flashinfer_impl_switches_prefill_kernel(monkeypatch):
     calls = []
     prefill = h512.prefill
     monkeypatch.setattr(
-        h512, "prefill", lambda *a, **k: calls.append(1) or prefill(*a, **k)
+        h512,
+        "prefill",
+        lambda *a, **k: calls.append(k.get("zero_tail", True)) or prefill(*a, **k),
     )
     metadata, kv_cache, query = _step()
     decode_tokens = metadata.num_decode_tokens
@@ -356,16 +359,21 @@ def test_flashinfer_impl_switches_prefill_kernel(monkeypatch):
     assert not calls
     h512.set_enabled(True)
     out = _forward(impl, metadata, kv_cache, query)
-    assert len(calls) == 1
+    assert calls == [True]
     assert not out.isnan().any()
     # Decode rows keep trtllm-gen; prefill rows match it.
     assert rel_l2(out[:decode_tokens], trt[:decode_tokens].float()) < 1e-3
     assert rel_l2(out[rows], trt[rows].float()) < 3e-2
+    # KV-sharing layers skip redundant tail-zeroing.
+    impl.kv_sharing_target_layer_name = "model.layers.5.self_attn.attn"
+    _forward(impl, metadata, kv_cache, query)
+    assert calls == [True, False]
+    impl.kv_sharing_target_layer_name = None
     # The switch flips back live.
     h512.set_enabled(False)
     again = _forward(impl, metadata, kv_cache, query)
     assert rel_l2(again[rows], trt[rows].float()) < 1e-3
-    assert len(calls) == 1
+    assert len(calls) == 2
 
 
 def test_flashinfer_impl_keeps_trtllm_for_ineligible_calls(monkeypatch):

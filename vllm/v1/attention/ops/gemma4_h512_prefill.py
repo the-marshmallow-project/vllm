@@ -49,10 +49,15 @@ def set_enabled(enabled: bool) -> None:
     _enabled = enabled
 
 
+def is_device_supported() -> bool:
+    """Cheap SM100 check without importing CuTe DSL or quack."""
+    return current_platform.is_cuda() and current_platform.is_device_capability(100)
+
+
 @functools.cache
 def is_platform_supported() -> bool:
     """SM100 (the kernel is built for sm_100a) with CuTe DSL and quack."""
-    if not current_platform.is_cuda() or not current_platform.is_device_capability(100):
+    if not is_device_supported():
         return False
     try:
         import quack  # noqa: F401
@@ -77,7 +82,12 @@ def supports_layer(
     has_alibi: bool,
     logits_soft_cap: float | None,
 ) -> bool:
-    """Whether a FlashInfer layer's static configuration fits the kernel."""
+    """Whether a FlashInfer layer's static configuration fits the kernel.
+
+    When the switch is off, only checks the GPU capability so default-off
+    startups do not import `quack` or the vendored CuTe DSL kernel; full
+    platform checks run lazily when enabled or queried in dev mode.
+    """
     return (
         head_size == HEAD_SIZE
         and kv_cache_dtype in ("fp8", "fp8_e4m3")
@@ -88,7 +98,8 @@ def supports_layer(
         and num_kv_heads > 0
         and num_heads % num_kv_heads == 0
         and num_heads // num_kv_heads <= 128
-        and is_platform_supported()
+        and is_device_supported()
+        and (not is_enabled() or is_platform_supported())
     )
 
 
@@ -104,6 +115,8 @@ def can_run(
         query.dtype == _FP8
         and k_cache.dtype == _FP8
         and v_cache.dtype == _FP8
+        and k_cache.stride(-1) == 1
+        and v_cache.stride(-1) == 1
         and isinstance(out, torch.Tensor)
         and out.dtype == torch.bfloat16
         and k_cache.shape[2] == PAGE_SIZE
@@ -243,7 +256,8 @@ def warmup(device: torch.device, num_heads: int, num_kv_heads: int) -> None:
         q,
         kv[..., :HEAD_SIZE],
         kv[..., HEAD_SIZE:],
-        block_tables=torch.zeros(1, 1, dtype=torch.int32, device=device),
+        # Width > 1 avoids Triton equal_to_1 specialization on stride(0).
+        block_tables=torch.zeros(1, 16, dtype=torch.int32, device=device),
         seq_lens=torch.ones(1, dtype=torch.int32, device=device),
         cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32, device=device),
         softmax_scale=1.0,
@@ -267,24 +281,24 @@ def _zero_last_page_tail_kernel(
     v_head_stride,
     v_token_stride,
     PAGE: tl.constexpr,
-    DIM: tl.constexpr,
+    DIM_I32: tl.constexpr,
 ):
-    req = tl.program_id(0)
-    head = tl.program_id(1)
+    req = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
     seq_len = tl.load(seq_lens_ptr + req)
     first = seq_len % PAGE
     if first != 0:
         page = tl.load(
             block_tables_ptr + req * block_tables_stride + (seq_len - 1) // PAGE
         ).to(tl.int64)
-        token = tl.arange(0, PAGE)[:, None]
-        dim = tl.arange(0, DIM)[None, :]
-        tail = (token >= first) & (dim < DIM)
-        zeros = tl.zeros((PAGE, DIM), dtype=tl.uint8)
-        k_offs = page * k_page_stride + head * k_head_stride + token * k_token_stride
-        tl.store(k_ptr + k_offs + dim, zeros, mask=tail)
-        v_offs = page * v_page_stride + head * v_head_stride + token * v_token_stride
-        tl.store(v_ptr + v_offs + dim, zeros, mask=tail)
+        k_base = k_ptr + page * k_page_stride + head * k_head_stride
+        v_base = v_ptr + page * v_page_stride + head * v_head_stride
+        cols = tl.arange(0, DIM_I32)
+        zeros = tl.zeros((DIM_I32,), dtype=tl.int32)
+        for tok in range(first, PAGE):
+            tok64 = tok.to(tl.int64)
+            tl.store(k_base + tok64 * k_token_stride + cols, zeros)
+            tl.store(v_base + tok64 * v_token_stride + cols, zeros)
 
 
 def zero_last_page_tail(
@@ -306,7 +320,8 @@ def zero_last_page_tail(
     (the prefix cache shares full pages only) and a later step writes each
     one before reading it.
     """
-    k, v = _u8(k_cache), _u8(v_cache)
+    k = _u8(k_cache).view(torch.int32)
+    v = _u8(v_cache).view(torch.int32)
     _zero_last_page_tail_kernel[(seq_lens.shape[0], k.shape[1])](
         k,
         v,
@@ -320,7 +335,7 @@ def zero_last_page_tail(
         v.stride(1),
         v.stride(2),
         PAGE=PAGE_SIZE,
-        DIM=HEAD_SIZE,
+        DIM_I32=HEAD_SIZE // 4,
     )
 
 
@@ -335,6 +350,7 @@ def prefill(
     softmax_scale: float,
     o_scale: float,
     out: torch.Tensor,
+    zero_tail: bool = True,
 ) -> None:
     """Causal paged prefill attention into `out`.
 
@@ -347,9 +363,12 @@ def prefill(
         lengths.
     softmax_scale: sm_scale * q_scale * k_scale; o_scale: v_scale.
     out: (total_q, num_heads, 512) BF16.
+    zero_tail: zero unused slots in each request's last page before attention;
+        skip for KV-sharing layers whose target already zeroed the same cache.
     """
     compiled = _get_compiled(query.device, query.shape[1], k_cache.shape[1])
-    zero_last_page_tail(k_cache, v_cache, block_tables, seq_lens)
+    if zero_tail:
+        zero_last_page_tail(k_cache, v_cache, block_tables, seq_lens)
     compiled(
         None,
         _u8(query),

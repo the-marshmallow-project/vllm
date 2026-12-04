@@ -72,13 +72,29 @@ def test_cpu_platform_is_unsupported():
         {"num_heads": 30, "num_kv_heads": 4},
     ],
 )
-def test_layer_eligibility(monkeypatch, change):
+def test_layer_eligibility(monkeypatch, switch, change):
+    monkeypatch.setattr(h512, "is_device_supported", lambda: True)
     monkeypatch.setattr(h512, "is_platform_supported", lambda: True)
     eligible = set(change) <= {"kv_cache_dtype", "num_heads", "num_kv_heads"} and (
         change.get("kv_cache_dtype", "fp8") in ("fp8", "fp8_e4m3")
         and change.get("num_heads", 32) % change.get("num_kv_heads", 4) == 0
     )
     assert h512.supports_layer(**(GEMMA4_FULL | change)) is eligible
+
+
+def test_default_off_skips_platform_import_check(monkeypatch, switch):
+    monkeypatch.setenv("VLLM_GEMMA4_H512_2CTA_PREFILL", "0")
+    monkeypatch.setattr(h512, "is_device_supported", lambda: True)
+    monkeypatch.setattr(
+        h512,
+        "is_platform_supported",
+        lambda: pytest.fail("default-off must not import quack/CuTe DSL"),
+    )
+    assert h512.supports_layer(**GEMMA4_FULL) is True
+
+    h512.set_enabled(True)
+    monkeypatch.setattr(h512, "is_platform_supported", lambda: False)
+    assert h512.supports_layer(**GEMMA4_FULL) is False
 
 
 def _call(page_size=32, q_dtype=FP8, kv_dtype=FP8, out_dtype=torch.bfloat16):
@@ -116,9 +132,13 @@ def test_overlapping_kv_views_are_eligible():
     query = torch.zeros(3, 32, 512, dtype=torch.uint8).view(FP8)
     out = torch.empty(3, 32, 512, dtype=torch.bfloat16)
     assert h512.can_run(query, kv[..., 128:640], kv[..., :512], out)
+    # Non-unit last stride must be rejected.
+    bad_k = torch.zeros(2, 4, 32, 512, 2, dtype=torch.uint8).view(FP8)[..., 0]
+    assert bad_k.stride(-1) == 2
+    assert not h512.can_run(query, bad_k, kv[..., :512], out)
 
 
-def _worker(impls):
+def _worker(impls, *, page_size=32, fuse_attn_quant=False):
     from vllm.v1.worker.gpu_worker import Worker
 
     worker = object.__new__(Worker)
@@ -127,7 +147,14 @@ def _worker(impls):
         for i, impl in enumerate(impls)
     }
     worker.vllm_config = SimpleNamespace(
-        compilation_config=SimpleNamespace(static_forward_context=layers)
+        compilation_config=SimpleNamespace(
+            static_forward_context=layers,
+            pass_config=SimpleNamespace(fuse_attn_quant=fuse_attn_quant),
+        )
+    )
+    worker.model_runner = SimpleNamespace(
+        attn_groups=[[SimpleNamespace(layer_names=list(layers))]],
+        kernel_block_sizes=[page_size],
     )
     worker.device = torch.device("cpu")
     return worker
@@ -145,10 +172,21 @@ def test_worker_rpc_requires_dev_mode(monkeypatch, switch):
 def test_worker_rpc_switches_and_warms_up(monkeypatch, switch):
     monkeypatch.setenv("VLLM_GEMMA4_H512_2CTA_PREFILL", "0")
     monkeypatch.setattr(envs, "VLLM_SERVER_DEV_MODE", True)
+    monkeypatch.setattr(h512, "is_platform_supported", lambda: True)
     warmed = []
     monkeypatch.setattr(h512, "warmup", lambda *args: warmed.append(args))
-    full = SimpleNamespace(h512_2cta_prefill=True, num_heads=32, num_kv_heads=4)
-    sliding = SimpleNamespace(h512_2cta_prefill=False, num_heads=32, num_kv_heads=16)
+    full = SimpleNamespace(
+        h512_2cta_prefill=True,
+        supports_quant_query_input=True,
+        num_heads=32,
+        num_kv_heads=4,
+    )
+    sliding = SimpleNamespace(
+        h512_2cta_prefill=False,
+        supports_quant_query_input=True,
+        num_heads=32,
+        num_kv_heads=16,
+    )
     worker = _worker([sliding, full, full, sliding])
 
     assert worker.get_h512_2cta_prefill() == {
@@ -170,10 +208,53 @@ def test_worker_rpc_switches_and_warms_up(monkeypatch, switch):
     assert len(warmed) == 1
 
 
+@pytest.mark.parametrize(
+    ("page_size", "supports_q", "fuse_attn_quant"),
+    [
+        (64, True, False),
+        (32, False, False),
+        (32, True, True),
+    ],
+)
+def test_worker_rpc_unsupported_runtime_config(
+    monkeypatch, switch, page_size, supports_q, fuse_attn_quant
+):
+    monkeypatch.setenv("VLLM_GEMMA4_H512_2CTA_PREFILL", "1")
+    monkeypatch.setattr(envs, "VLLM_SERVER_DEV_MODE", True)
+    monkeypatch.setattr(h512, "is_platform_supported", lambda: True)
+    monkeypatch.setattr(h512, "warmup", lambda *args: pytest.fail("no warmup"))
+    full = SimpleNamespace(
+        h512_2cta_prefill=True,
+        supports_quant_query_input=supports_q,
+        num_heads=32,
+        num_kv_heads=4,
+    )
+    worker = _worker([full], page_size=page_size, fuse_attn_quant=fuse_attn_quant)
+    assert worker.get_h512_2cta_prefill() == {
+        "enabled": False,
+        "supported": False,
+        "applies_from_recorder_step": None,
+    }
+    h512.set_enabled(False)
+    assert worker.set_h512_2cta_prefill(True) == {
+        "enabled": False,
+        "supported": False,
+        "applies_from_recorder_step": None,
+    }
+    assert not h512.is_enabled()
+
+
 def test_worker_rpc_unsupported_without_eligible_layers(monkeypatch, switch):
     monkeypatch.setattr(envs, "VLLM_SERVER_DEV_MODE", True)
+    monkeypatch.setattr(h512, "is_platform_supported", lambda: True)
     monkeypatch.setattr(h512, "warmup", lambda *args: pytest.fail("no warmup"))
-    sliding = SimpleNamespace(h512_2cta_prefill=False, num_heads=32, num_kv_heads=16)
+    sliding = SimpleNamespace(
+        h512_2cta_prefill=False,
+        supports_quant_query_input=True,
+        num_heads=32,
+        num_kv_heads=16,
+    )
     worker = _worker([sliding, SimpleNamespace()])
     assert worker.get_h512_2cta_prefill()["supported"] is False
-    assert worker.set_h512_2cta_prefill(True)["enabled"] is True
+    assert worker.set_h512_2cta_prefill(True)["enabled"] is False
+    assert not h512.is_enabled()

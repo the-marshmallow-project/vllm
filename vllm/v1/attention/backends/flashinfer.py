@@ -2124,19 +2124,6 @@ class FlashInferImpl(AttentionImpl):
                 )
             self.sinks = sinks
 
-        # Gemma 4 full-attention layers may run prefill on the 2-CTA FP8
-        # kernel instead of trtllm-gen (VLLM_GEMMA4_H512_2CTA_PREFILL).
-        self.h512_2cta_prefill = gemma4_h512_prefill.supports_layer(
-            num_heads=num_heads,
-            num_kv_heads=num_kv_heads,
-            head_size=head_size,
-            kv_cache_dtype=self.kv_cache_dtype,
-            window_left=self.window_left,
-            has_sinks=sinks is not None,
-            has_alibi=alibi_slopes is not None,
-            logits_soft_cap=logits_soft_cap,
-        )
-
         self.supports_xqa_or_trtllm_gen_decode = can_use_trtllm_attention(
             num_heads, num_kv_heads, is_prefill=False
         )
@@ -2150,6 +2137,28 @@ class FlashInferImpl(AttentionImpl):
             and current_platform.is_device_capability_family(100)
             and vllm_config is not None
             and not vllm_config.attention_config.disable_flashinfer_q_quantization
+        )
+        # Gemma 4 full-attention layers may run prefill on the 2-CTA FP8
+        # kernel instead of trtllm-gen (VLLM_GEMMA4_H512_2CTA_PREFILL).
+        self.h512_2cta_prefill = (
+            self.supports_quant_query_input
+            and not getattr(
+                vllm_config.compilation_config.pass_config, "fuse_attn_quant", False
+            )
+            and (
+                vllm_config.model_config is None
+                or vllm_config.model_config.dtype == torch.bfloat16
+            )
+            and gemma4_h512_prefill.supports_layer(
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_size=head_size,
+                kv_cache_dtype=self.kv_cache_dtype,
+                window_left=self.window_left,
+                has_sinks=sinks is not None,
+                has_alibi=alibi_slopes is not None,
+                logits_soft_cap=logits_soft_cap,
+            )
         )
         self.bmm1_scale: float | None = None
         self.bmm2_scale: float | None = None
@@ -2220,8 +2229,10 @@ class FlashInferImpl(AttentionImpl):
 
     # FlashInfer requires attention sinks to be float32
     def process_weights_after_loading(self, act_dtype: torch.dtype):
-        if self.h512_2cta_prefill and (
-            gemma4_h512_prefill.is_enabled() or envs.VLLM_SERVER_DEV_MODE
+        if (
+            self.h512_2cta_prefill
+            and gemma4_h512_prefill.is_enabled()
+            and gemma4_h512_prefill.is_platform_supported()
         ):
             gemma4_h512_prefill.warmup(
                 torch.device("cuda", torch.cuda.current_device()),
@@ -2664,7 +2675,9 @@ class FlashInferImpl(AttentionImpl):
                 if (
                     self.h512_2cta_prefill
                     and gemma4_h512_prefill.is_enabled()
+                    and attn_metadata.causal
                     and mock_kv_cache is kv_cache_tuple
+                    and gemma4_h512_prefill.is_platform_supported()
                     and gemma4_h512_prefill.can_run(prefill_query, *kv_cache_tuple, out)
                 ):
                     gemma4_h512_prefill.prefill(
@@ -2676,6 +2689,7 @@ class FlashInferImpl(AttentionImpl):
                         softmax_scale=self.bmm1_scale,
                         o_scale=self.bmm2_scale,
                         out=out,
+                        zero_tail=self.kv_sharing_target_layer_name is None,
                     )
                 else:
                     trtllm_batch_context_with_kv_cache(

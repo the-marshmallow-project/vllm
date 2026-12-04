@@ -1504,7 +1504,7 @@ class FlashAttentionH512Fp8Sm100:
                     # n_block indexes tiles here; pages are looked up per box in load_pages
                     mPageTable_cur = None
                     mPT = mPageTable[batch_idx, None]
-                    max_page = (seqlen.seqlen_k - 1) // self.tma_page_size
+                    max_page = max(0, (seqlen.seqlen_k - 1) // self.tma_page_size)
                     rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
                     gVp = cute.local_tile(mV[None, None, head_idx_kv, None], (self.tma_page_size, 128), (0, None, None))
                     gVtp = cute.local_tile(mVt[None, None, head_idx_kv, None], (self.tma_page_size, 128), (0, None, None))
